@@ -17,3 +17,36 @@ These measurements cover the same pair of headless GB10 systems and the same FIT
 [The live test](../../tests/flash_direct_chat.py) sends three turns per conversation with greedy streaming and checks the returned code. Replay on an isolated server with `python3 tests/flash_direct_chat.py "$BASE_URL" --tag flash-direct-r1`. Use `--baseline` on the pre-fix build to measure misses without requiring cache hits. Use fresh tags when repeating a run. The unmodified upstream server was not separately measured with this conversation script.
 
 [Configuration, tests and limitations](../../KV-SHARDING.md)
+
+## Sharded optimization trials
+
+The best four-stream result came from combining query transfer overlap and two-stage prefix batching. Paired speculative verification remains experimental. See [switches and safety requirements](../../KV-SHARDING.md#experimental-throughput-switches) and [per-batch data](optimization-trials.csv).
+
+| Profile | Coding ×1 | Coding ×2 | Coding ×4 | ×4 first token | Cold 16K ×1 | Cold 16K ×2 | Cold 16K ×4 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mia upstream, 1,638,400 tokens | 46.57 | 67.61 | 99.24 | 275 ms | 2,914 | 2,901 | 2,902 |
+| Previous 4M with prefix fix, one trial | 45.39 | 65.29 | 97.38 | 666 ms | 2,524 | 2,463 | 2,463 |
+| A · Query overlap | 44.60 | 65.90 | 93.65 | 653 ms | 2,537 | 2,528 | 2,474 |
+| B · A plus prefix batching | 44.64 | 69.76 | **101.61** | **294 ms** | 2,540 | 2,533 | 2,453 |
+| C · B plus paired verification | 49.49 | 68.41 | 97.68¹ | 303 ms | 2,532 | 2,529 | 2,464 |
+
+Rates are aggregate tokens/s. Coding rates pool output after the first token over the sum of the measured decode windows. The first-token column is the median of the batch medians. Coding used three distinct seeded workloads per concurrency except the previous 4M reference. The upstream comparison uses the archived three-trial suite, which differs from the single upstream batch in throughput.csv. Cold prefill uses a single retrieval batch at each width. The request hashes matched and uncached input counts were checked. Runs took place sequentially. The small differences from upstream need more trials to establish a reliable lead.
+
+* A used engine eb33d06 with `NC_SHARD_ATTN=1`. B and C used 2a760f9 with `NC_SHARD_ATTN=1 NC_SHARD_PACK=1`. Only C enabled `NC_SHARD_SPEC=1`. The first attempted B run stalled during a four-lane batch. We excluded it and fixed the graph eligibility mismatch between the head and worker before restarting B from scratch.
+* A to B reduced the median four-request coding TTFT by 55%. In all three B coding batches, the first token of each of the four streams arrived within 0.7 ms of the others. In a separate four-chat test with 197 prompt tokens each, the median time to first content on the second turn fell from 352 to 148 ms with 195 of 209 tokens reused. The longer chat test still reused 4,199 of 4,213 tokens.
+* Cold 16K throughput at four streams remained about 15% below upstream. The four-slot 4,194,304-token pool, 1,048,576 per request, vision on rank 1, 8,192-row maximum prefill batch, 2,044 MiB attic allocation per rank and all guard thresholds were held constant across A, B and C. The lowest sampled available memory during B startup and primary checks was 6.87 GiB on rank 0 and 7.38 GiB on rank 1.
+* Each completed configuration returned all 14 cold retrieval codes and all four changed-suffix codes correctly and matched the four upstream greedy reference answers. Vision OCR, tool calling, cache-boundary and multi-turn checks passed. The paired CUDA attention test matched two independent calls bit for bit across ragged lane lengths. These checks do not establish broad coding quality or validate four simultaneous million-token generations.
+
+¹ C's first four-stream trial included a stream that reported 400 tokens but emitted only 132 visible characters, followed by 11.36 seconds of silence. The recorded rate includes that suspect trial. The other two four-stream trials ran at 98.7 and 95.8 tokens/s. Thirteen additional requests did not reproduce the stall. C's single-stream result also varied from 45.0 to 58.8 tokens/s. Across coding trials 1 and 2, accepted drafts as a fraction of drafted tokens were 47.1%, 48.4% and 46.1% for A, B and C respectively. Trial 0 lacked separate draft counters for each coding batch.
+
+### Repeating the measurements
+
+Run on a freshly started, idle server. Supply a base URL without the API suffix. The runner uses the standard library, generates the matched request bodies, and checks retrieval answers, cold caches, stream endings and generation counters. It rejects coding responses with more than one second of trailing silence. It never executes generated code.
+
+```bash
+python3 benchmarks/flash-tp2/replay.py "$BASE_URL" > replay.jsonl
+python3 tests/flash_direct_chat.py "$BASE_URL" --tag fresh-short --rows 12
+python3 tests/flash_direct_chat.py "$BASE_URL" --tag fresh-long --rows 320
+```
+
+The replay omits the separate smoke, changed-suffix and cache tests between coding rounds. These can affect warm-up and timing. Use fresh chat tags when rerunning on the same server.

@@ -91,3 +91,15 @@ The native regression accepts early termination only on the engine's EOS token (
 One matched batch of four independent synthetic chats, with greedy decoding and identical messages on each build. TTFT measures time to first nonempty streamed content. The first follow-up originally reused zero tokens. The second previously matched a page-aligned 4,096 tokens. On a separate single chat the first follow-up reused 13,738 of 13,752 tokens and took 0.132 s to first content. Cache entries remain subject to eviction and restarts.
 
 The fresh-ID repeat measured 4.53 s, 0.38 s and 0.41 s respectively. All 14 native lengths passed with MTP activity. A separate one-token check across the same page boundaries had 14 correct exact hits, 14 correct continuations and zero false hits on changed history. Anthropic Messages also passed a follow-up, exact retry and edit control. Vision OCR and tool calling passed. These live continuation tests used text prompts up to 13,764 tokens and did not attempt a full 4M live fill.
+
+## Experimental throughput switches
+
+Pass these environment variables to the TP2 launcher on the head. It sends the same values to both ranks. All three default to 0. Use the same binary on both Sparks. The worker reads the head's graph eligibility decision from the trunk command, so mixing builds can stall short packed requests.
+
+| Switch | Effect with sharded KV |
+|---|---|
+| `NC_SHARD_ATTN=1` | The layer owner computes the sparse index. For eligible batches of at least 64 rows, transfer the 4,096 query values per row while processing local attention. The receiver uses the expired index normalization buffer, then waits for the transfer before processing the peer queries. |
+| `NC_SHARD_PACK=1` | Batch eligible short text prompts up to the reusable checkpoint, publish each lane's state, then batch the two transient assistant markers. Only the last pass samples. The existing page, row and causal work limits still apply. Longer prompts, vision and forced splits retain the existing paths. |
+| `NC_SHARD_SPEC=1` | Combine the two 16-head groups in one CUDA launch for short verification and draft graphs. Preserve the long-context split-K path. Run eligible text-only draft cache updates locally on the owner and keep distributed projections and image broadcasts synchronized. |
+
+All three switches leave the draft depth policy, sampling parameters, page capacity, vision placement and memory guards unchanged. [Benchmark details and replay](benchmarks/flash-tp2/README.md#sharded-optimization-trials) cover the 4M configuration.
