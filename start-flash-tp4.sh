@@ -328,6 +328,18 @@ esac
 
 # --- Main TP=4 cluster launch -----------------------------------------------------------------------------------------
 [[ "${TP}" == "4" || "${TP}" == "2" ]] || die "TP must be 4 (default: spark5..spark8) or 2, got: ${TP}"
+if [[ "${NC_TP2_SHARD:-0}" == 1 ]]; then
+  [[ "$TP" == 2 && "$FITQ" == 1 && "$MAX_SLOTS" == 4 && "$MAX_SEQ_LEN" == 1048576 ]] ||
+    die "Sharded KV requires Flash FITQ2 TP2 with 4 slots and 1M per slot"
+  [[ "$MEM_CHECK" == 1 && "$MEM_NEED_GIB" =~ ^[0-9]+$ && "$MEM_NEED_GIB" -ge 117 &&
+     "$NC_SPARK_MEM_RESERVE_GIB" =~ ^[0-9]+$ && "$NC_SPARK_MEM_RESERVE_GIB" -ge 5 &&
+     "$NC_FITQ2_TP2_VISION_RANK1" == 1 ]] ||
+    die "Sharded KV requires rank-1 vision, memory checking, 117 GiB available and a 5 GiB reserve"
+  case "${NC_KV_POOL_PAGES}:${MAX_BATCH}" in
+    12288:16384|16384:8192) ;;
+    *) die "Use 12288 pages with batch 16384 or 16384 pages with batch 8192" ;;
+  esac
+fi
 command -v docker >/dev/null 2>&1 || die "docker is not installed on $(hostname)."
 
 USE_SYSTEMD=0
@@ -383,6 +395,14 @@ DOCKER_RUN_COMMON=(
   --ulimit core=0
 )
 [[ ! -e /dev/infiniband ]] || DOCKER_RUN_COMMON+=(--device /dev/infiniband)
+
+r0_opts=(--pid=host --user "${RANK0_USER:-$(id -u):$(id -g)}")
+r0_prefix=()
+if [[ "${NC_TP2_SHARD:-0}" == 1 ]]; then
+  [[ -x "$(dirname "$ENGINE_BIN")/attic-exec" ]] || die "Build attic-exec first"
+  r0_opts=(--user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges)
+  r0_prefix=(/opt/nemochonk/bin/attic-exec "$(id -u)" "$(id -g)")
+fi
 
 archive_previous_logs() {
   local has_logs=0
@@ -467,16 +487,15 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   done
 
   tp4_rank_env 0
-  r0_user="${RANK0_USER:-$(id -u):$(id -g)}"
   r0cmd=(docker run -d --name "${CONTAINER_NAME}" --init --restart=no
-         --pid=host --user "${r0_user}"
+         "${r0_opts[@]}"
          "${DOCKER_RUN_COMMON[@]}"
          "${RANK_ENV[@]}"
          -v "${MODEL_DIR}:${MODEL_MOUNT}:ro"
          -v "$(dirname "${ENGINE_BIN}"):/opt/nemochonk/bin:ro"
          -v "${RUN_DIR}:${RUN_DIR}"
          "${TP4_IMAGE}"
-         /opt/nemochonk/bin/nemochonk_engine --rank 0 "${COMMON_ENGINE_ARGS[@]}" --serve-socket "${SOCK_PATH}")
+         "${r0_prefix[@]}" /opt/nemochonk/bin/nemochonk_engine --rank 0 "${COMMON_ENGINE_ARGS[@]}" --serve-socket "${SOCK_PATH}")
   printf '[dry-run rank 0 on %s]\n  %s\n' "$(hostname)" "$(printf '%q ' "${r0cmd[@]}" | sed 's/ $//')"
   printf '[dry-run http on %s]\n  %s %s %s\n' "$(hostname)" "${PY_BIN}" "${ROOT}/server/http_server.py" "$(printf '%q ' "${HTTP_ARGS[@]}" | sed 's/ $//')"
   log "DRY_RUN=1 — nothing stopped, built, or started."
@@ -558,10 +577,9 @@ for i in $(worker_ids | sort -rn); do
 done
 
 tp4_rank_env 0
-r0_user="${RANK0_USER:-$(id -u):$(id -g)}"
 log "Launching rank 0 on $(hostname) (local ${MODEL_DIR} -> ${MODEL_MOUNT}, socket ${SOCK_PATH})..."
 if ! docker run -d --name "${CONTAINER_NAME}" --init --restart=no \
-    --pid=host --user "${r0_user}" \
+    "${r0_opts[@]}" \
     "${DOCKER_RUN_COMMON[@]}" \
     "${RANK_ENV[@]}" \
     -v "${MODEL_DIR}:${MODEL_MOUNT}:ro" \
@@ -569,7 +587,7 @@ if ! docker run -d --name "${CONTAINER_NAME}" --init --restart=no \
     -v "${RUN_DIR}:${RUN_DIR}" \
     ${RANK0_EXTRA_DOCKER_ARGS:-} \
     "${TP4_IMAGE}" \
-    ${RANK0_WRAP:-} /opt/nemochonk/bin/nemochonk_engine --rank 0 "${COMMON_ENGINE_ARGS[@]}" --serve-socket "${SOCK_PATH}" >/dev/null; then
+    ${RANK0_WRAP:-} "${r0_prefix[@]}" /opt/nemochonk/bin/nemochonk_engine --rank 0 "${COMMON_ENGINE_ARGS[@]}" --serve-socket "${SOCK_PATH}" >/dev/null; then
   NC_HOLDING_LOCK=1 ARCHIVE_ON_STOP=0 "${ROOT}/stop-flash-tp4.sh" >/dev/null 2>&1 || true
   die "Failed to launch rank 0 on $(hostname)."
 fi

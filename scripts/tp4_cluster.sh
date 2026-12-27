@@ -640,6 +640,12 @@ tp4_rank_env() {
     -e "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
     -e "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
   )
+  if [[ "${NC_TP2_SHARD:-0}" == 1 ]]; then
+    [[ "$TP" == 2 && "$FITQ" == 1 ]] || die "KV sharding requires FITQ2 TP=2"
+    RANK_ENV+=(-e NC_TP2_SHARD=1
+      --mount type=bind,src=/run/spark-attic,dst=/run/spark-attic,readonly
+      --mount type=bind,src=/etc/spark-attic/key,dst=/etc/spark-attic/key,readonly)
+  fi
   if [[ -n "${NODE_GID[r]:-}" ]]; then
     RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
   fi

@@ -64,7 +64,7 @@ TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
 HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget
 
-ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
+ALL_BINS := $(BUILD_DIR)/attic-exec $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
 all: $(ALL_BINS)
 
@@ -119,3 +119,13 @@ clean:
 -include $(wildcard $(BUILD_DIR)/*.d)
 
 .PHONY: all test test-host clean
+
+# Run only with inference stopped. This borrows the full display carveout.
+$(BUILD_DIR)/test_tp2_pool.o: tests/test_tp2_pool.cu | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/test_tp2_pool: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(BUILD_DIR)/test_tp2_pool.o
+	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/attic-exec: src/attic_exec.cpp src/kv_attic.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MF $@.d $< -o $@ -lcuda

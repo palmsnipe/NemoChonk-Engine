@@ -442,6 +442,27 @@ private:
     std::vector<SequenceState> slots_;
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
+    bool kv_split_ = false;
+    __nv_bfloat16* peer_attention_ = nullptr;
+    bool owns_kv(int layer) const { return !kv_split_ || tp_.rank() == (layer & 1); }
+    int local_kv(int layer) const { return kv_split_ ? layer / 2 : layer; }
+    // Keep the original per-rank query and output projections. The layer owner
+    // applies the same attention kernel to both halves, passing only Q and O
+    // (including the fixed QKV row padding) over the existing graph-safe link.
+    template<class Attention>
+    void shared_attention(int layer, int rows, int qkv_dim, int q_dim, Attention attention, int row0=0) {
+        auto* q = scratch_.smqa_qkv + size_t(row0)*qkv_dim;
+        auto* out = scratch_.smqa_attn_out + size_t(row0)*q_dim;
+        if (!kv_split_) { attention(q,out); return; }
+        const int owner = layer & 1;
+        const bool here = tp_.rank() == owner;
+        if (here) attention(q,out);
+        // Local K/V already persisted. Reuse QKV storage for peer queries.
+        launch_rdma_tp2_copy(tp_.rdma_dev(), q, size_t(rows)*qkv_dim*2, 1-owner, main_stream_);
+        if (here) attention(q,peer_attention_);
+        launch_rdma_tp2_copy(tp_.rdma_dev(), here ? peer_attention_ : out,
+                             size_t(rows)*q_dim*2, owner, main_stream_);
+    }
     std::vector<PrefixCheckpoint> global_prefixes_;
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;

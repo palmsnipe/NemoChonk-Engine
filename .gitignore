@@ -8,7 +8,7 @@ build/
 *.ptx
 
 # Python environment & caches
-.venv/
+.venv
 __pycache__/
 *.py[cod]
 
