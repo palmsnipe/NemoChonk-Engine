@@ -15327,32 +15327,26 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             st.cur_pos = pos_before[b] + committed_count[b];
 
             // Schedule exact unified MTP KV catch-up rows j = g .. c-1 (handles pure-copy g=0, pure-MTP g=k, and hybrid g=2!)
+            // A stopped lane needs them too: finish_session publishes its prefix, and one saved without them
+            // turns GPU drafting off for every later turn that resumes from it.
             if (sess.mtp_synced && max_mtp_k > 0) {
                 const int g = gpu_drafted_k[b];
                 const int c = committed_count[b];
-                if (!stopped) {
-                    if (c > g) {
-                        const int n_cu = c - g;
-                        catchup_lanes.push_back(SpecLane{s, total_catchup_rows, n_cu, mtp_base_pos[b] + g});
-                        for (int j = g; j < c; ++j) {
-                            const __nv_bfloat16* src_h = (j == 0)
-                                ? sess.d_mtp_hidden
-                                : (scratch_.final_hidden + static_cast<size_t>(r0 + j - 1) * D);
-                            NC_CUDA_CHECK(cudaMemcpyAsync(
-                                scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + (j - g)) * D,
-                                src_h, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-                            h_catchup_toks.push_back(verify_window[b][j]);
-                        }
-                        total_catchup_rows += n_cu;
+                if (c > g) {
+                    const int n_cu = c - g;
+                    catchup_lanes.push_back(SpecLane{s, total_catchup_rows, n_cu, mtp_base_pos[b] + g});
+                    for (int j = g; j < c; ++j) {
+                        const __nv_bfloat16* src_h = (j == 0)
+                            ? sess.d_mtp_hidden
+                            : (scratch_.final_hidden + static_cast<size_t>(r0 + j - 1) * D);
+                        NC_CUDA_CHECK(cudaMemcpyAsync(
+                            scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + (j - g)) * D,
+                            src_h, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                        h_catchup_toks.push_back(verify_window[b][j]);
                     }
-                    st.mtp_pos = mtp_base_pos[b] + c;
-                } else {
-                    if (c > g) {
-                        sess.mtp_synced = false; // Terminal stop skipped catch-up; mark unsynced for gen_ckpt safety
-                    } else {
-                        st.mtp_pos = mtp_base_pos[b] + c;
-                    }
+                    total_catchup_rows += n_cu;
                 }
+                st.mtp_pos = mtp_base_pos[b] + c;
             }
         }
 
