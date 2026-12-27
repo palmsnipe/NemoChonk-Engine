@@ -444,6 +444,10 @@ private:
     KvPagePool kv_pool_;
     bool kv_split_ = false;
     bool shard_attn_ = false;
+    bool shard_spec_ = false;
+    void verify_attention(int layer, int rows, int qkv_dim, int q_dim,
+                          const SmqaLaneBatch* batch, int lanes, int max_rows,
+                          int topk, bool long_ctx, int heads);
     __nv_bfloat16* peer_attention_ = nullptr;
     bool owns_kv(int layer) const { return !kv_split_ || tp_.rank() == (layer & 1); }
     int local_kv(int layer) const { return kv_split_ ? layer / 2 : layer; }

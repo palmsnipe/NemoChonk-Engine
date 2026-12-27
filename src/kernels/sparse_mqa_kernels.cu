@@ -2227,6 +2227,7 @@ __global__ void select_topk_radix_lanes_dev_kernel(
     }
 }
 
+template<bool paired>
 __global__ void sparse_mqa_fp8_attn_lanes_dev_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -2234,7 +2235,7 @@ __global__ void sparse_mqa_fp8_attn_lanes_dev_kernel(
     const int32_t* __restrict__ topk_indices,
     __nv_bfloat16* __restrict__ out,
     int topk,
-    int n_heads)
+    int n_heads, const __nv_bfloat16* peer_q, __nv_bfloat16* peer_out)
 {
     constexpr int HEAD_DIM = 256;
     constexpr int NUM_WARPS = 4;
@@ -2245,6 +2246,13 @@ __global__ void sparse_mqa_fp8_attn_lanes_dev_kernel(
     const SmqaLaneBatch& batch = *d_batch;
     int t = blockIdx.x;
     int h = blockIdx.y;
+    if constexpr (paired) {
+        if (h >= n_heads) {
+            h -= n_heads;
+            qkv = peer_q;
+            out = peer_out;
+        }
+    }
     int l = blockIdx.z;
     if (l >= batch.num_lanes || t >= batch.rows[l] || h >= n_heads) return;
 
@@ -2355,6 +2363,16 @@ __global__ void sparse_mqa_fp8_attn_lanes_dev_kernel(
             o_dst[128 + lane * 4 + i] = __float2bfloat16(sum1 * inv_l);
         }
     }
+}
+
+void launch_tp2_paired_attention(const __nv_bfloat16* q, const __nv_bfloat16* peer_q,
+    const SmqaLaneBatch* batch, int lanes, int max_rows, int layer,
+    const int32_t* topk_indices, __nv_bfloat16* out, __nv_bfloat16* peer_out,
+    int topk, cudaStream_t stream)
+{
+    const dim3 grid(max_rows, 32, lanes);
+    sparse_mqa_fp8_attn_lanes_dev_kernel<true><<<grid, 128, 0, stream>>>(
+        q, batch, layer, topk_indices, out, topk, 16, peer_q, peer_out);
 }
 
 // ============================================================================
@@ -7198,8 +7216,8 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     }
 
     dim3 g(max_rows, n_heads, num_lanes);
-    sparse_mqa_fp8_attn_lanes_dev_kernel<<<g, 128, 0, stream>>>(
-        qkv, d_batch, cache_layer_idx, topk_indices, out, topk, n_heads);
+    sparse_mqa_fp8_attn_lanes_dev_kernel<false><<<g, 128, 0, stream>>>(
+        qkv, d_batch, cache_layer_idx, topk_indices, out, topk, n_heads, nullptr, nullptr);
 }
 
 

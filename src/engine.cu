@@ -1000,6 +1000,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         if (const char* e = std::getenv(name)) return std::atoi(e) != 0;
         return def;
     };
+    shard_spec_ = kv_split_ && env_bool("NC_SHARD_SPEC", false);
+    if (kv_split_) std::printf("[shard] paired verify=%d\n", int(shard_spec_));
     shard_attn_ = kv_split_ && env_bool("NC_SHARD_ATTN", false);
     if (kv_split_) std::printf("[shard] attention=%d\n", int(shard_attn_));
     const bool is_nano_tp1  = (rt.tp_world == 1 && weights_.cfg.is_nano());
@@ -1780,6 +1782,36 @@ void NemoChonkEngine::run_gdp_layer_lanes(
     if (tp_.active() && !defer_allreduce) {
         tp_.allreduce_bf16_inplace(out, static_cast<size_t>(total_rows) * cfg.dim, main_stream_);
     }
+}
+
+// Called only after any outstanding expert exchange has advanced the RDMA
+// sequence. Each CTA retains the original head-local reduction order.
+void NemoChonkEngine::verify_attention(int layer, int rows, int qkv_dim, int q_dim,
+    const SmqaLaneBatch* batch, int lanes, int max_rows, int topk, bool long_ctx, int heads)
+{
+    // Keep split-K for long histories. For short graphs stage peer queries in
+    // the unused tail of the prefill output buffer, never over a live tensor.
+    if (shard_spec_ && !long_ctx && heads == 16 && qkv_dim == 4608 && q_dim == 4096 &&
+        rows <= 32 && rows * (q_dim + qkv_dim) <= weights_.rt.max_batch_tokens * q_dim &&
+        tp_.rdma_dev().cap >= 8192) {
+        const int owner = layer & 1;
+        const bool here = tp_.rank() == owner;
+        auto* peer_q = peer_attention_ + rows * q_dim;
+        launch_rdma_tp2_queries(tp_.rdma_dev(), here ? peer_q : scratch_.smqa_qkv,
+                                rows, 1-owner, main_stream_);
+        if (here) {
+            launch_tp2_paired_attention(scratch_.smqa_qkv, peer_q, batch, lanes, max_rows,
+                local_kv(layer), scratch_.idx_topk, scratch_.smqa_attn_out,
+                peer_attention_, topk, main_stream_);
+        }
+        launch_rdma_tp2_copy(tp_.rdma_dev(), here ? peer_attention_ : scratch_.smqa_attn_out,
+                             size_t(rows) * q_dim * 2, owner, main_stream_);
+        return;
+    }
+    shared_attention(layer, rows, qkv_dim, q_dim, [&](auto* query, auto* result) {
+        launch_sparse_mqa_fp8_attn_lanes_dev(query, batch, lanes, max_rows, local_kv(layer),
+            scratch_.idx_topk, result, topk, main_stream_, long_ctx, rows, heads);
+    });
 }
 
 void NemoChonkEngine::run_sparse_mqa_layer(
@@ -6369,12 +6401,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             // Expert unpack must advance the RDMA sequence before the KV exchange.
             if (kv_split_ && overlap_moe_rdma && shard_pre)
                 NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dec_unpack_ev_, 0));
-            shared_attention(blk.spec.smqa_idx, total_rows, qkv_local, q_local, [&](auto* query, auto* result) {
-                launch_sparse_mqa_fp8_attn_lanes_dev(
-                    query, d_smqa_batch, num_lanes, max_rows, local_kv(blk.spec.smqa_idx),
-                    scratch_.idx_topk, result, cfg.dsa_topk, main_stream_,
-                    long_ctx, total_rows, attn_h_loc);
-            });
+            verify_attention(blk.spec.smqa_idx, total_rows, qkv_local, q_local,
+                             d_smqa_batch, num_lanes, max_rows, cfg.dsa_topk, long_ctx, attn_h_loc);
             launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
@@ -6685,16 +6713,18 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
         }
     }
 
-    if (long_ctx) {
-        launch_layernorm(scratch_.normed_a, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
-                         scratch_.idx_q_norm, B_d, cfg.dim, cfg.dsa_norm_eps, main_stream_);
-        launch_linear(lt_handle_, scratch_.idx_q_norm, smqa.idx_wq_b, scratch_.idx_q_raw,
+    if (!shard_spec_ || owns_kv(cfg.n_smqa_layers())) {
+        if (long_ctx) {
+            launch_layernorm(scratch_.normed_a, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
+                             scratch_.idx_q_norm, B_d, cfg.dim, cfg.dsa_norm_eps, main_stream_);
+            launch_linear(lt_handle_, scratch_.idx_q_norm, smqa.idx_wq_b, scratch_.idx_q_raw,
+                          scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+        }
+        launch_linear(lt_handle_, scratch_.normed_a, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                       scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+        launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
+                         scratch_.idx_k_norm, B_d, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
     }
-    launch_linear(lt_handle_, scratch_.normed_a, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
-    launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
-                     scratch_.idx_k_norm, B_d, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
     launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
     if (owns_kv(cfg.n_smqa_layers())) {
@@ -6719,12 +6749,8 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     // Expert unpack must advance the RDMA sequence before the KV exchange.
     if (kv_split_ && has_shortcut && ov_moe && shard_pre)
         NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dec_unpack_ev_, 0));
-    shared_attention(cfg.n_smqa_layers(), B_d, qkv_local, q_local, [&](auto* query, auto* result) {
-        launch_sparse_mqa_fp8_attn_lanes_dev(
-            query, d_smqa_batch, B_d, 1, cache_idx,
-            scratch_.idx_topk, result, cfg.dsa_topk, main_stream_,
-            long_ctx, B_d, attn_h_loc);
-    });
+    verify_attention(cfg.n_smqa_layers(), B_d, qkv_local, q_local,
+                     d_smqa_batch, B_d, 1, cfg.dsa_topk, long_ctx, attn_h_loc);
     launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
 
@@ -10046,7 +10072,10 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
            tp_.active() && tp_.rdma_active() &&
            skip_bcast_h && !has_mm && T >= 1024);
 
-    if (tp_.active() && tp_.is_master()) {
+    // Sharded text prefill keeps all MTP state on rank zero. No peer reads
+    // these embeddings or hidden rows. Preserve all multimodal broadcasts.
+    const bool local_cache = shard_spec_ && !row_par && !has_mm && tp_.is_master();
+    if (!local_cache && tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
         hdr.op = static_cast<uint32_t>(TpOp::FORWARD_MTP_CACHE_ONLY);
         hdr.a  = slot_idx;
@@ -10091,7 +10120,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
             }
         }
     }
-    if (tp_.active() && tp_.is_master() && !skip_bcast_h) {
+    if (!local_cache && tp_.active() && tp_.is_master() && !skip_bcast_h) {
         tp_.broadcast_bf16(const_cast<__nv_bfloat16*>(d_prev_hidden), static_cast<size_t>(T) * cfg.dim, main_stream_);
     }
 
@@ -10257,7 +10286,12 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
     const int dsa_kw_d = cfg.dsa_kw_dim();
     const int smqa_q_d = cfg.local_attn_q_dim(weights_.rt.tp_world);
 
-    if (tp_.active() && tp_.is_master()) {
+    const int tp_w = weights_.rt.tp_world;
+    const bool shard_cu_mtp = enable_sharded_mtp_linear_ && tp_.rdma_active() &&
+        (total_rows <= 32) && (mtp.mtp_linear.N == cfg.dim) && ((cfg.dim % (tp_w * 8)) == 0);
+    // When the linear layer is distributed both ranks must still participate.
+    const bool local_cache = shard_spec_ && !shard_cu_mtp && tp_.is_master();
+    if (!local_cache && tp_.active() && tp_.is_master()) {
         std::vector<TpLaneWire> wlanes(num_lanes);
         for (int l = 0; l < num_lanes; ++l) {
             wlanes[l] = TpLaneWire{lanes[l].slot_id, lanes[l].row0, lanes[l].rows, lanes[l].start_pos};
@@ -10269,7 +10303,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
         hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
         tp_.send_cmd(hdr, wlanes.data());
     }
-    if (tp_.active()) {
+    if (!local_cache && tp_.active()) {
         tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(total_rows), main_stream_);
         tp_.broadcast_bf16(const_cast<__nv_bfloat16*>(d_prev_hidden), static_cast<size_t>(total_rows) * cfg.dim, main_stream_);
     }
@@ -10278,9 +10312,6 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
                            total_rows, cfg.dim, 1, main_stream_);
     launch_mtp_concat_norms(scratch_.mtp_embed, d_prev_hidden, mtp.norm_e, mtp.norm_h,
                             scratch_.mtp_concat, total_rows, cfg.dim, cfg.norm_eps, main_stream_);
-    const int tp_w = weights_.rt.tp_world;
-    const bool shard_cu_mtp = enable_sharded_mtp_linear_ && tp_.rdma_active() &&
-        (total_rows <= 32) && (mtp.mtp_linear.N == cfg.dim) && ((cfg.dim % (tp_w * 8)) == 0);
     if (shard_cu_mtp) {
         const int d_local = cfg.dim / tp_w;
         LinearWeight mtp_lin_sh = mtp.mtp_linear;
@@ -10310,6 +10341,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
         launch_rmsnorm(scratch_.mtp_res, mtp.attn_norm, scratch_.normed_a, total_rows, cfg.dim, cfg.norm_eps, main_stream_);
     }
 
+    if (shard_spec_ && !owns_kv(cfg.n_smqa_layers())) return;
     launch_linear(lt_handle_, scratch_.normed_a, mtp.smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
     launch_layernorm(scratch_.idx_kw_raw, mtp.smqa.idx_k_norm_w, mtp.smqa.idx_k_norm_b,

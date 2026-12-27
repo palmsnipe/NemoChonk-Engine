@@ -970,6 +970,11 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     int num_lanes, int max_rows, int cache_layer_idx,
     cudaStream_t stream);
 
+// Two TP query groups consume the same short-context KV in one launch.
+void launch_tp2_paired_attention(const __nv_bfloat16*, const __nv_bfloat16*,
+    const SmqaLaneBatch*, int, int, int, const int32_t*, __nv_bfloat16*,
+    __nv_bfloat16*, int, cudaStream_t);
+
 void launch_sparse_mqa_fp8_attn_lanes_dev(
     const __nv_bfloat16* qkv,
     const SmqaLaneBatch* d_batch,
