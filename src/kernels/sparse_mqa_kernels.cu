@@ -2365,16 +2365,6 @@ __global__ void sparse_mqa_fp8_attn_lanes_dev_kernel(
     }
 }
 
-void launch_tp2_paired_attention(const __nv_bfloat16* q, const __nv_bfloat16* peer_q,
-    const SmqaLaneBatch* batch, int lanes, int max_rows, int layer,
-    const int32_t* topk_indices, __nv_bfloat16* out, __nv_bfloat16* peer_out,
-    int topk, cudaStream_t stream)
-{
-    const dim3 grid(max_rows, 32, lanes);
-    sparse_mqa_fp8_attn_lanes_dev_kernel<true><<<grid, 128, 0, stream>>>(
-        q, batch, layer, topk_indices, out, topk, 16, peer_q, peer_out);
-}
-
 // ============================================================================
 // Round 6 Frontier 2A: Persistent-K Native FP8 TC DSA Scorer + Certified Top-2048
 //   - Planar 128B-aligned IndexPage (33,792 B = 256 tokens, 0 extra VRAM)
@@ -7150,6 +7140,16 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     dim3 g(max_rows, num_lanes);
     sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel<<<g, 128, 0, stream>>>(
         kv_buf, row_stride, kv_col_offset, d_batch, cache_layer_idx);
+}
+
+void launch_tp2_paired_attention(const __nv_bfloat16* q, const __nv_bfloat16* peer_q,
+    const SmqaLaneBatch* batch, int lanes, int max_rows, int layer,
+    const int32_t* topk_indices, __nv_bfloat16* out, __nv_bfloat16* peer_out,
+    int topk, cudaStream_t stream)
+{
+    const dim3 grid(max_rows, 32, lanes);
+    sparse_mqa_fp8_attn_lanes_dev_kernel<true><<<grid, 128, 0, stream>>>(
+        q, batch, layer, topk_indices, out, topk, 16, peer_q, peer_out);
 }
 
 void launch_sparse_mqa_fp8_attn_lanes_dev(
