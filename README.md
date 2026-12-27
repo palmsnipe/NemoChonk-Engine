@@ -14,7 +14,30 @@ A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scrat
 
 ---
 
-## Supported Models, Modes & Shared KV Pool
+## Experimental Flash on two Sparks
+
+This branch extends [MiaAI-Lab’s engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) with opt-in layer-wise KV sharding and spark-attic support for **Flash FITQ2 3.5 bpw**. It also restores text-only direct-answer prefix reuse. The original unsharded launcher settings remain the default.
+
+**Choose the 4M profile for multiple long conversations.** The two Sparks share 4,194,304 tokens, 2.56 times the upstream pool of 1,638,400. Both profiles allow four concurrent sessions and up to 1,048,576 tokens per session, including output. The pool also serves speculative decoding and checkpoints. The 4M allocation passed full-buffer tests, but four simultaneous million-token conversations have not been tested.
+
+**Choose upstream for faster cold prompts.** These are paired runs on the same two GB10 Sparks with identical requests. Decode is aggregate coding throughput. Prefill and time to first token (TTFT) are from separate cold retrieval prompts of about 16K tokens per request.
+
+| Flash FITQ2 | Requests | Decode (tok/s) | Prefill (tok/s) | Median TTFT (s) |
+|---|---:|---:|---:|---:|
+| Upstream | 1 | 47.72 | 2,925 | 5.60 |
+| Sharded 4M | 1 | 45.39 | 2,524 | 6.49 |
+| Upstream | 2 | 73.33 | 2,893 | 8.48 |
+| Sharded 4M | 2 | 65.29 | 2,463 | 11.48 |
+| Upstream | 4 | 100.88 | 2,904 | 19.63 |
+| Sharded 4M | 4 | 97.38 | 2,463 | 21.66 |
+
+**Follow-up latency.** In a separate four-chat test, the first follow-up reused 4,199 of 4,213 tokens. Median TTFT dropped from 7.26 s to 0.38 s compared with the earlier sharded build. The cold first turn went from 4.41 s to 4.62 s. This comparison isolates the prefix fix within the fork.
+
+Read the [sharding setup and safeguards](KV-SHARDING.md) before enabling the experimental profiles. The measured deployment uses two headless Sparks, 2,044 MiB of spark-attic per rank, worker-side vision, a 5 GiB engine reserve and external watchdogs on both hosts. [Benchmark method and CSV results](benchmarks/flash-tp2/) cover upstream, 3M, 4M and the final prefix fix. Each throughput row represents one batch.
+
+---
+
+## Upstream defaults for supported models and shared KV pools
 
 All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Indexer pool** (`256` tokens/page) with copy-on-write (COW) prefix sharing across concurrent sessions. Every session can grow up to **`max_seq_len`** (default **`1,048,576`** / `1M` on Flash) drawn from the shared pool.
 
@@ -25,7 +48,7 @@ All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Index
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
 
-> **Shared KV Pool math (Flash-422B):** Sparse MQA uses `attn_n_kv_heads=1` across **13 layers** (`12` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`8,580 B/tok`** = **`2.0947 MiB` per 256-token page**, replicated on every TP rank.
+> **Shared KV pool math for unsharded Flash-422B** Sparse MQA uses `attn_n_kv_heads=1` across **13 layers** (`12` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`8,580 B/tok`** = **`2.0947 MiB` per 256-token page**, replicated on every TP rank.
 >
 > **Vision rank-1 offload:** On Flash TP=2 and TP=4 (`NC_FITQ2_TP2_VISION_RANK1=1`, default ON), the ~`3.16 GiB` BF16 Pixtral Vision encoder lives on **rank 1 (`spark2`)** to free unified RAM on the API/NFS head node (`spark1`). Rank 0 invokes it over remote `TpOp::VISION_ENCODE` RPC — **`/health` reporting `"vision": false` on rank 0 is expected** and Vision remains fully enabled.
 >
