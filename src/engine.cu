@@ -12002,6 +12002,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
     const int num_slots = static_cast<int>(slots_.size());
     const bool is_flash_tp_srv = weights_.cfg.is_flash() && tp_.active();
+    const bool pack_direct = kv_split_ && [] {
+        const char* v = std::getenv("NC_SHARD_PACK");
+        return v && std::atoi(v) != 0;
+    }();
+    if (kv_split_) std::printf("[shard] packed direct=%d\n", int(pack_direct));
     const int max_mtp_k = std::min(is_flash_tp_srv ? 4 : 3, std::max(0, weights_.rt.mtp_steps));
     std::vector<std::unique_ptr<ActiveSession>> active(num_slots);
     uint64_t lru_clock = 1;
@@ -12957,6 +12962,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 (cnt_decoding > 0) ? std::min(mixed_packed_cap, env_packed_max_rows) : env_packed_max_rows,
                 (scratch_.ffn_inter_rows > 0) ? scratch_.ffn_inter_rows : env_packed_max_rows);
             std::vector<int> packed_slots;
+            bool split_batch = false;
             int packed_rows = 0;
             int64_t causal_pairs = 0;
             for (int k = 0; k < num_slots && static_cast<int>(packed_slots.size()) < SmqaLaneBatch::MAX_LANES; ++k) {
@@ -12966,8 +12972,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
                 int pos = sess.prefill_pos;
                 int rem = prompt_len - pos;
-                // A packed lane completes in one pass and cannot save mid-prompt state.
-                if (pos < sess.stable_prompt_end) continue;
+                // Keep the two passes uniform. Both fit the existing lane, page
+                // and causal budgets because we charge the whole prompt here.
+                const bool split = pos < sess.stable_prompt_end;
+                if (split && (!pack_direct || sess.forced_ckpt_pos > pos)) continue;
+                if (!packed_slots.empty() && split != split_batch) continue;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;
@@ -12975,6 +12984,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int64_t lane_pairs = static_cast<int64_t>(rem) * pos + (static_cast<int64_t>(rem) * (rem + 1)) / 2;
                 if (causal_pairs + lane_pairs > env_packed_max_pairs) continue;
                 if (!ensure_slot_kv_pages(s, pos + rem + 2, main_stream_)) continue;
+                split_batch = split;
                 packed_slots.push_back(s);
                 packed_rows += rem;
                 causal_pairs += lane_pairs;
@@ -12991,134 +13001,142 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 set_moe_prefill_allow_persist_l2((cnt_decoding == 0) && (!tp_.active() || ((prefill_numeric_mode_tag_ & 0x100u) != 0)));
 
-                std::vector<int> h_pf_tokens;
-                h_pf_tokens.reserve(packed_rows);
-                std::vector<SpecLane> pf_lanes;
-                pf_lanes.reserve(B_pf);
-                int row_off = 0;
-                for (int l = 0; l < B_pf; ++l) {
-                    int s = packed_slots[l];
-                    auto& sess = *active[s];
-                    int pos = sess.prefill_pos;
-                    int rem = static_cast<int>(sess.req.prompt_ids.size()) - pos;
-                    pf_lanes.push_back(SpecLane{s, row_off, rem, pos});
-                    h_pf_tokens.insert(h_pf_tokens.end(),
-                                       sess.req.prompt_ids.begin() + pos,
-                                       sess.req.prompt_ids.begin() + pos + rem);
-                    row_off += rem;
-                }
-
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    scratch_.d_tokens, h_pf_tokens.data(),
-                    static_cast<size_t>(packed_rows) * sizeof(int),
-                    cudaMemcpyHostToDevice, main_stream_));
-
-                forward_trunk_lanes(scratch_.d_tokens, pf_lanes.data(), B_pf, packed_rows,
-                                    false, scratch_.final_hidden, /*allow_graph=*/false);
-                if (packed_rows >= 256) {
-                    size_t cur_lim = 0;
-                    if (cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim > 0) {
-                        NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                        NC_CUDA_CHECK(cudaCtxResetPersistingL2Cache());
-                        NC_CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
-                    }
-                }
-
-                // Mixed cold + partial-hit MTP cache-only update (handles 1-token cold prompts & saved prev_chunk_h!)
-                if (max_mtp_k > 0) {
-                    std::vector<int> h_mtp_tokens;
-                    std::vector<SpecLane> mtp_lanes;
-                    int mtp_row_off = 0;
+                // First pass publishes the reusable prefix including recurrent state
+                // and MTP position. Only the second pass samples and emits a token.
+                auto packed_pass = [&](bool prefix_only) {
+                    std::vector<int> h_pf_tokens;
+                    h_pf_tokens.reserve(packed_rows);
+                    std::vector<SpecLane> pf_lanes;
+                    pf_lanes.reserve(B_pf);
+                    int row_off = 0;
                     for (int l = 0; l < B_pf; ++l) {
                         int s = packed_slots[l];
                         auto& sess = *active[s];
-                        if (!sess.mtp_synced) continue;
-                        int pos = pf_lanes[l].start_pos;
-                        int rem = pf_lanes[l].rows;
-                        int trunk_r0 = pf_lanes[l].row0;
-                        int skip_l = (pos == 0) ? 1 : 0;
-                        int n_mtp = rem - skip_l;
-                        if (n_mtp <= 0) continue; // 1-token cold prompt: no MTP token to cache yet
+                        int pos = sess.prefill_pos;
+                        const int end = prefix_only ? sess.stable_prompt_end
+                                                    : static_cast<int>(sess.req.prompt_ids.size());
+                        const int rem = end - pos;
+                        pf_lanes.push_back(SpecLane{s, row_off, rem, pos});
+                        h_pf_tokens.insert(h_pf_tokens.end(),
+                                           sess.req.prompt_ids.begin() + pos,
+                                           sess.req.prompt_ids.begin() + pos + rem);
+                        row_off += rem;
+                    }
 
-                        mtp_lanes.push_back(SpecLane{s, mtp_row_off, n_mtp, slots_[s].mtp_pos});
-                        h_mtp_tokens.insert(h_mtp_tokens.end(),
-                                            sess.req.prompt_ids.begin() + pos + skip_l,
-                                            sess.req.prompt_ids.begin() + pos + rem);
+                    NC_CUDA_CHECK(cudaMemcpyAsync(
+                        scratch_.d_tokens, h_pf_tokens.data(),
+                        static_cast<size_t>(row_off) * sizeof(int),
+                        cudaMemcpyHostToDevice, main_stream_));
 
-                        if (pos > 0) {
-                            // Partial hit: first MTP token pairs with saved d_prev_chunk_h BEFORE overwrite!
-                            NC_CUDA_CHECK(cudaMemcpyAsync(
-                                scratch_.mtp_prev_h + static_cast<size_t>(mtp_row_off) * D,
-                                sess.d_prev_chunk_h, static_cast<size_t>(D) * sizeof(__nv_bfloat16),
-                                cudaMemcpyDeviceToDevice, main_stream_));
-                            if (rem > 1) {
+                    forward_trunk_lanes(scratch_.d_tokens, pf_lanes.data(), B_pf, row_off,
+                                        false, scratch_.final_hidden, /*allow_graph=*/false);
+                    if (row_off >= 256) {
+                        size_t cur_lim = 0;
+                        if (cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim > 0) {
+                            NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                            NC_CUDA_CHECK(cudaCtxResetPersistingL2Cache());
+                            NC_CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
+                        }
+                    }
+
+                    // Mixed cold + partial-hit MTP cache-only update (handles 1-token cold prompts & saved prev_chunk_h!)
+                    if (max_mtp_k > 0) {
+                        std::vector<int> h_mtp_tokens;
+                        std::vector<SpecLane> mtp_lanes;
+                        int mtp_row_off = 0;
+                        for (int l = 0; l < B_pf; ++l) {
+                            int s = packed_slots[l];
+                            auto& sess = *active[s];
+                            if (!sess.mtp_synced) continue;
+                            int pos = pf_lanes[l].start_pos;
+                            int rem = pf_lanes[l].rows;
+                            int trunk_r0 = pf_lanes[l].row0;
+                            int skip_l = (pos == 0) ? 1 : 0;
+                            int n_mtp = rem - skip_l;
+                            if (n_mtp <= 0) continue; // 1-token cold prompt: no MTP token to cache yet
+
+                            mtp_lanes.push_back(SpecLane{s, mtp_row_off, n_mtp, slots_[s].mtp_pos});
+                            h_mtp_tokens.insert(h_mtp_tokens.end(),
+                                                sess.req.prompt_ids.begin() + pos + skip_l,
+                                                sess.req.prompt_ids.begin() + pos + rem);
+
+                            if (pos > 0) {
+                                // Partial hit: first MTP token pairs with saved d_prev_chunk_h BEFORE overwrite!
                                 NC_CUDA_CHECK(cudaMemcpyAsync(
-                                    scratch_.mtp_prev_h + static_cast<size_t>(mtp_row_off + 1) * D,
+                                    scratch_.mtp_prev_h + static_cast<size_t>(mtp_row_off) * D,
+                                    sess.d_prev_chunk_h, static_cast<size_t>(D) * sizeof(__nv_bfloat16),
+                                    cudaMemcpyDeviceToDevice, main_stream_));
+                                if (rem > 1) {
+                                    NC_CUDA_CHECK(cudaMemcpyAsync(
+                                        scratch_.mtp_prev_h + static_cast<size_t>(mtp_row_off + 1) * D,
+                                        scratch_.final_hidden + static_cast<size_t>(trunk_r0) * D,
+                                        static_cast<size_t>(rem - 1) * D * sizeof(__nv_bfloat16),
+                                        cudaMemcpyDeviceToDevice, main_stream_));
+                                }
+                            } else {
+                                NC_CUDA_CHECK(cudaMemcpyAsync(
+                                    scratch_.mtp_prev_h + static_cast<size_t>(mtp_row_off) * D,
                                     scratch_.final_hidden + static_cast<size_t>(trunk_r0) * D,
-                                    static_cast<size_t>(rem - 1) * D * sizeof(__nv_bfloat16),
+                                    static_cast<size_t>(n_mtp) * D * sizeof(__nv_bfloat16),
                                     cudaMemcpyDeviceToDevice, main_stream_));
                             }
-                        } else {
+                            mtp_row_off += n_mtp;
+                        }
+                        if (mtp_row_off > 0) {
                             NC_CUDA_CHECK(cudaMemcpyAsync(
-                                scratch_.mtp_prev_h + static_cast<size_t>(mtp_row_off) * D,
-                                scratch_.final_hidden + static_cast<size_t>(trunk_r0) * D,
-                                static_cast<size_t>(n_mtp) * D * sizeof(__nv_bfloat16),
-                                cudaMemcpyDeviceToDevice, main_stream_));
+                                scratch_.d_tokens, h_mtp_tokens.data(),
+                                static_cast<size_t>(mtp_row_off) * sizeof(int),
+                                cudaMemcpyHostToDevice, main_stream_));
+                            forward_mtp_cache_only_lanes(
+                                scratch_.d_tokens, scratch_.mtp_prev_h,
+                                mtp_lanes.data(), static_cast<int>(mtp_lanes.size()), mtp_row_off,
+                                /*allow_graph=*/false);
+                            for (const auto& ml : mtp_lanes) {
+                                slots_[ml.slot_id].mtp_pos += ml.rows;
+                            }
                         }
-                        mtp_row_off += n_mtp;
                     }
-                    if (mtp_row_off > 0) {
+
+                    // Gather last trunk hidden row per lane into scratch_.mtp_hidden [B_pf, D] + update prefix caches
+                    for (int l = 0; l < B_pf; ++l) {
+                        int s = packed_slots[l];
+                        auto& sess = *active[s];
+                        auto& st = slots_[s];
+                        int pos = pf_lanes[l].start_pos;
+                        int rem = pf_lanes[l].rows;
+                        const __nv_bfloat16* last_h =
+                            scratch_.final_hidden + static_cast<size_t>(pf_lanes[l].row0 + rem - 1) * D;
                         NC_CUDA_CHECK(cudaMemcpyAsync(
-                            scratch_.d_tokens, h_mtp_tokens.data(),
-                            static_cast<size_t>(mtp_row_off) * sizeof(int),
-                            cudaMemcpyHostToDevice, main_stream_));
-                        forward_mtp_cache_only_lanes(
-                            scratch_.d_tokens, scratch_.mtp_prev_h,
-                            mtp_lanes.data(), static_cast<int>(mtp_lanes.size()), mtp_row_off,
-                            /*allow_graph=*/false);
-                        for (const auto& ml : mtp_lanes) {
-                            slots_[ml.slot_id].mtp_pos += ml.rows;
+                            sess.d_prev_chunk_h, last_h, static_cast<size_t>(D) * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, main_stream_));
+                        NC_CUDA_CHECK(cudaMemcpyAsync(
+                            sess.d_mtp_hidden, last_h, static_cast<size_t>(D) * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, main_stream_));
+                        NC_CUDA_CHECK(cudaMemcpyAsync(
+                            scratch_.mtp_hidden + static_cast<size_t>(l) * D, last_h,
+                            static_cast<size_t>(D) * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, main_stream_));
+
+                        sess.committed_tokens.insert(
+                            sess.committed_tokens.end(),
+                            sess.req.prompt_ids.begin() + pos,
+                            sess.req.prompt_ids.begin() + pos + rem);
+                        sess.prefill_pos += rem;
+
+                        flush_gdp_pending(s);
+                        if (paged_kv_enabled_) {
+                            publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
+                                                  sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
+                                                  true, lru_clock++, main_stream_);
+                        } else {
+                            st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
+                                               sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
+                                               D, main_stream_, prefill_numeric_mode_tag_);
                         }
                     }
-                }
-
-                // Gather last trunk hidden row per lane into scratch_.mtp_hidden [B_pf, D] + update prefix caches
-                for (int l = 0; l < B_pf; ++l) {
-                    int s = packed_slots[l];
-                    auto& sess = *active[s];
-                    auto& st = slots_[s];
-                    int pos = pf_lanes[l].start_pos;
-                    int rem = pf_lanes[l].rows;
-                    const __nv_bfloat16* last_h =
-                        scratch_.final_hidden + static_cast<size_t>(pf_lanes[l].row0 + rem - 1) * D;
-                    NC_CUDA_CHECK(cudaMemcpyAsync(
-                        sess.d_prev_chunk_h, last_h, static_cast<size_t>(D) * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToDevice, main_stream_));
-                    NC_CUDA_CHECK(cudaMemcpyAsync(
-                        sess.d_mtp_hidden, last_h, static_cast<size_t>(D) * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToDevice, main_stream_));
-                    NC_CUDA_CHECK(cudaMemcpyAsync(
-                        scratch_.mtp_hidden + static_cast<size_t>(l) * D, last_h,
-                        static_cast<size_t>(D) * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToDevice, main_stream_));
-
-                    sess.committed_tokens.insert(
-                        sess.committed_tokens.end(),
-                        sess.req.prompt_ids.begin() + pos,
-                        sess.req.prompt_ids.begin() + pos + rem);
-                    sess.prefill_pos += rem;
-
-                    flush_gdp_pending(s);
-                    if (paged_kv_enabled_) {
-                        publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
-                                              sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                              true, lru_clock++, main_stream_);
-                    } else {
-                        st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
-                                           sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                           D, main_stream_, prefill_numeric_mode_tag_);
-                    }
-                }
+                };
+                if (split_batch) packed_pass(true);
+                packed_pass(false);
 
                 // ONE batched lm_head read across ALL B_pf prompts (saves 12.46 GB on 16-slot burst!)
                 run_lm_head_logits(scratch_.mtp_hidden, B_pf, false, 2, 0);
