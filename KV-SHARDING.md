@@ -47,4 +47,27 @@ The request hashes and generation counters matched across configurations. Four f
 * Four concurrent 24,254-token inventories returned four distinct expected answers in 37.72 seconds at 3M and 38.68 seconds at 4M. Image OCR and structured tool calls succeeded on each. The head health flag for local vision was false because vision ran on the worker.
 * At 4M, an additional 110,967-token retrieval was correct both cold and on exact replay. TTFT fell from 45.679 seconds to 0.043 seconds with all prompt tokens cached.
 * The minimum sampled Linux MemAvailable during startup and paired benchmarks was 9.89/9.77 GiB at 3M and 6.57/7.42 GiB at 4M on ranks 0/1. The extended 4M checks saw rank 1 reach 7.40 GiB. Memory was sampled approximately every half second. These are observations, not guarantees for every workload.
-* Upstream `tests/direct_cache_test.py --expect-mtp` failed at both capacities when a random token prompt ended before its requested token count. A separate seeded check at 4M with a one-token output found 14/14 full exact hits and 0/14 false hits on modified history. All 14 continuations that replaced the final two direct-answer markers missed the prefix. The upstream request parser accepts `cache_before_suffix`, but the engine at 8300e53 does not consume that hint. The branch leaves that behavior unchanged. Ordinary prefix reuse and direct-answer continuation reuse should be measured separately.
+
+## Direct-answer continuation fix
+
+The original Flash scheduler at 8300e53 accepted the HTTP tokenizer's two-token suffix hint but never used it. This branch adapts the upstream 0e1f7ed implementation to Flash. For text-only direct answers, both ranks save the recurrent state immediately before the temporary thinking markers. The final two tokens get the next prefill turn so the first response does not wait behind unrelated cold prompts. The exact prompt snapshot remains available. This optimization leaves image requests and the HTTP opt-out (`NC_DIRECT_PREFIX_CACHE=0`) unchanged.
+
+On a dedicated idle server run these checks with the actual socket and base URL.
+
+```sh
+python3 tests/direct_cache_test.py --socket "$TEST_SOCKET" --expect-mtp
+python3 tests/flash_direct_chat.py "$BASE_URL" --tag "$(date +%s)"
+python3 tests/flash_direct_chat.py "$BASE_URL" --count 1 --rows 1050 --tag "$(date +%s)"
+```
+
+The native regression accepts early termination only on the engine's EOS token (2). A first-token EOS ends the request before speculation. The test still checks token accounting, all prefix lengths, and actual speculative drafting for multi-token continuations. The streaming check reads cache counts from the response and checks each conversation's answer.
+
+| Four concurrent streams | Median TTFT before | Median TTFT after | Cached tokens per request after |
+|---|---:|---:|---:|
+| Cold prompt | 4.41 s | 4.62 s | 0 / 4,201 |
+| First follow-up | 7.26 s | 0.38 s | 4,199 / 4,213 |
+| Second follow-up | 0.65 s | 0.38 s | 4,211 / 4,225 |
+
+One matched batch of four independent synthetic chats, with greedy decoding and identical messages on each build. TTFT measures time to first nonempty streamed content. The first follow-up originally reused zero tokens. The second previously matched a page-aligned 4,096 tokens. On a separate single chat the first follow-up reused 13,738 of 13,752 tokens and took 0.132 s to first content. Cache entries remain subject to eviction and restarts.
+
+The fresh-ID repeat measured 4.53 s, 0.38 s and 0.41 s respectively. All 14 native lengths passed with MTP activity. A separate one-token check across the same page boundaries had 14 correct exact hits, 14 correct continuations and zero false hits on changed history. Anthropic Messages also passed a follow-up, exact retry and edit control. Vision OCR and tool calling passed. These live continuation tests used text prompts up to 13,764 tokens and did not attempt a full 4M live fill.

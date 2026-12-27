@@ -12083,7 +12083,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         release_session_vision_bufs(s, sess);
 
         // Save end-of-generation hybrid checkpoint so multi-turn/completion continuations get ~99.9% cache hit!
-        if (sess.prefill_done && sess.d_mtp_hidden &&
+        // For direct answers retain the stable prefix and exact prompt instead.
+        // The generated tail includes transient markers removed on the next turn.
+        if (!sess.stable_prompt_end && sess.prefill_done && sess.d_mtp_hidden &&
             static_cast<int>(sess.committed_tokens.size()) == st.cur_pos &&
             st.cur_pos > sess.stats.prompt_tokens)
         {
@@ -12303,6 +12305,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess->sw_ema[0] = 0.56f; sess->sw_ema[1] = 0.33f; sess->sw_ema[2] = 0.20f; sess->sw_ema[3] = 0.13f; sess->sw_ema[4] = 0.08f;
                 }
                 sess->stats.prompt_tokens = static_cast<int>(sess->req.prompt_ids.size());
+                // Port the direct-answer split from 0e1f7ed to the Flash scheduler.
+                // Only the trusted tokenizer hint identifies transient markers.
+                if (paged_kv_enabled_ && sess->req.cache_before_suffix == 2 &&
+                    sess->stats.prompt_tokens > 2 && sess->req.images.empty()) {
+                    sess->stable_prompt_end = sess->stats.prompt_tokens - 2;
+                }
                 sess->t_prefill_start = std::chrono::steady_clock::now();
 
                 sess->d_mtp_hidden   = scratch_.slot_mtp_hidden   + static_cast<size_t>(chosen_slot) * weights_.cfg.dim;
@@ -12765,8 +12773,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.prefill_pos += cur_len;
 
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
-                    (next_chunk_is_last || (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
-                    (sess.prefill_pos % KV_PAGE_TOKENS == 0))
+                    (sess.prefill_pos == sess.stable_prompt_end ||
+                     ((next_chunk_is_last || sess.prefill_pos == sess.forced_ckpt_pos) &&
+                      sess.prefill_pos % KV_PAGE_TOKENS == 0)))
                 {
                     bool straddles_img = false;
                     std::vector<ImageSpanKey> pfx_spans;
@@ -12783,6 +12792,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         publish_global_prefix(pf_slot, sess.committed_tokens, pfx_spans,
                                               chunk_last_h, sess.mtp_synced && (max_mtp_k > 0),
                                               true, lru_clock++, main_stream_);
+                        // Finish just the two marker tokens on the next prefill turn.
+                        // Rotating here queues the first reply behind every other cold
+                        // prompt. Normal round robin resumes after the suffix.
+                        if (sess.prefill_pos == sess.stable_prompt_end) prefill_rr = pf_slot;
                     }
                 }
             }
@@ -12947,6 +12960,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
                 int pos = sess.prefill_pos;
                 int rem = prompt_len - pos;
+                // A packed lane completes in one pass and cannot save mid-prompt state.
+                if (pos < sess.stable_prompt_end) continue;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;
@@ -13350,6 +13365,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 next_chunk_is_last = (pos + cur_len < prompt_len) &&
                                      ((prompt_len - (pos + cur_len)) <= chunk_sz);
+            }
+
+            // Apply after every planner, before KV admission or cursor slicing.
+            // Recurrent state must be captured before processing either marker.
+            if (pos < sess.stable_prompt_end && pos + cur_len >= sess.stable_prompt_end) {
+                cur_len = sess.stable_prompt_end - pos;
+                next_chunk_is_last = true;
             }
 
             if (cur_len > 0) {
