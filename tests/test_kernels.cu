@@ -5431,6 +5431,38 @@ void test_round9_32lane_parity(cudaStream_t stream) {
     check_pass("R9 W1A 32-Lane Paged SMQA + Slot 31 Alone Parity", smqa_bit_diffs == 0 && pool.verify_invariants(),
                static_cast<double>(smqa_bit_diffs), "bit_diffs");
 
+    // Verify the two halves of a short TP2 verification graph independently.
+    // Ragged rows and distinct query groups detect a swapped or aliased output.
+    {
+        constexpr int R = 10, N = R * 4096;
+        SmqaLaneBatch sb{};
+        sb.num_lanes = sb.max_rows = 4;
+        sb.total_rows = R;
+        sb.kv_layer_stride_rows = pool.kv_layer_stride_rows();
+        for (int s = 0; s < 4; ++s) {
+            sb.row0[s] = s * (s + 1) / 2;
+            sb.rows[s] = s + 1;
+            sb.start_pos[s] = 0;
+            sb.kv_cache[s] = pool.kv_base;
+            sb.idx_cache[s] = pool.idx_base;
+            sb.page_table[s] = pool.slot_table_dev(s);
+        }
+        NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb, sizeof(sb), cudaMemcpyHostToDevice));
+        auto* peer = d_qkv + R * 4608;
+        launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(d_qkv, 4608, 4096, d_sb, 4, 4, 0, stream);
+        launch_sparse_mqa_fp8_attn_lanes_dev(d_qkv, d_sb, 4, 4, 0, d_topk, d_out_ref, TOPK, stream);
+        launch_sparse_mqa_fp8_attn_lanes_dev(peer, d_sb, 4, 4, 0, d_topk, d_out_ref + N, TOPK, stream);
+        launch_tp2_paired_attention(d_qkv, peer, d_sb, 4, 4, 0, d_topk,
+                                    d_out_batched, d_out_batched + N, TOPK, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        NC_CUDA_CHECK(cudaMemcpy(h_bat.data(), d_out_batched, 2 * N * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref, 2 * N * 2, cudaMemcpyDeviceToHost));
+        int diffs = 0, distinct = 0;
+        for (int i = 0; i < 2 * N; ++i) diffs += h_bat[i] != h_ref[i];
+        for (int i = 0; i < N; ++i) distinct += h_ref[i] != h_ref[i + N];
+        check_pass("TP2 paired verify vs sequential paged attention", distinct && !diffs, diffs, "bit_diffs");
+    }
+
     // 2. 32-Lane GDP conv1d + Householder3 recurrent _dev parity (K=0 across 32 distinct slots)
     const int CONV_DIM = SequenceState::CONV_DIM;
     std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(B) * 18432);
