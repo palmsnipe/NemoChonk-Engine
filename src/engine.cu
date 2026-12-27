@@ -1000,6 +1000,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         if (const char* e = std::getenv(name)) return std::atoi(e) != 0;
         return def;
     };
+    shard_attn_ = kv_split_ && env_bool("NC_SHARD_ATTN", false);
+    if (kv_split_) std::printf("[shard] attention=%d\n", int(shard_attn_));
     const bool is_nano_tp1  = (rt.tp_world == 1 && weights_.cfg.is_nano());
     const bool is_flash_tp  = (rt.tp_world > 1  && weights_.cfg.is_flash());
 
@@ -1810,13 +1812,14 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     const int t_short = std::max(0, std::min(T, dsa_topk - start_pos));
     const int T_long  = T - t_short;
 
-    if (!precomputed_qkv) {
-        launch_linear(lt_handle_, normed_in, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
-                      scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, main_stream_);
+    if (!shard_attn_ || owns_kv(layer)) {
+        if (!precomputed_qkv) {
+            launch_linear(lt_handle_, normed_in, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
+                          scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, main_stream_);
+        }
+        launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
+                         scratch_.idx_k_norm, T, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
     }
-    launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
-                     scratch_.idx_k_norm, T, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
-
     static int s_dsa_persist = -1;
     static int s_dsa_native_fp8 = -1;
     if (s_dsa_persist < 0) {
@@ -2182,18 +2185,19 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
     }
     const bool need_dsa_q = (max_valid_lanes > cfg.dsa_topk);
 
-    if (need_dsa_q) {
-        launch_layernorm(normed_in, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
-                         scratch_.idx_q_norm, total_rows, cfg.dim, cfg.dsa_norm_eps, main_stream_);
-        launch_linear(lt_handle_, scratch_.idx_q_norm, smqa.idx_wq_b, scratch_.idx_q_raw,
+    if (!shard_attn_ || owns_kv(layer)) {
+        if (need_dsa_q) {
+            launch_layernorm(normed_in, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
+                             scratch_.idx_q_norm, total_rows, cfg.dim, cfg.dsa_norm_eps, main_stream_);
+            launch_linear(lt_handle_, scratch_.idx_q_norm, smqa.idx_wq_b, scratch_.idx_q_raw,
+                          scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+        }
+        launch_linear(lt_handle_, normed_in, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                       scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+
+        launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
+                         scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
     }
-    launch_linear(lt_handle_, normed_in, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
-
-    launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
-                     scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
-
     launch_linear(lt_handle_, normed_in, smqa.wqkv, scratch_.smqa_qkv,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
 
@@ -6328,17 +6332,19 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             }
         } else {
             const auto& smqa = blk.smqa;
-            if (long_ctx) {
-                launch_layernorm(scratch_.normed_a, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
-                                 scratch_.idx_q_norm, total_rows, cfg.dim, cfg.dsa_norm_eps, main_stream_);
-                launch_linear(lt_handle_, scratch_.idx_q_norm, smqa.idx_wq_b, scratch_.idx_q_raw,
+            if (!shard_attn_ || owns_kv(blk.spec.smqa_idx)) {
+                if (long_ctx) {
+                    launch_layernorm(scratch_.normed_a, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
+                                     scratch_.idx_q_norm, total_rows, cfg.dim, cfg.dsa_norm_eps, main_stream_);
+                    launch_linear(lt_handle_, scratch_.idx_q_norm, smqa.idx_wq_b, scratch_.idx_q_raw,
+                                  scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+                }
+                launch_linear(lt_handle_, scratch_.normed_a, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                               scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+                launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
+                                 scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps,
+                                 main_stream_, dsa_kw);
             }
-            launch_linear(lt_handle_, scratch_.normed_a, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
-                          scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
-            launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
-                             scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps,
-                             main_stream_, dsa_kw);
             launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             if (owns_kv(blk.spec.smqa_idx)) {

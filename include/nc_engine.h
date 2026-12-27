@@ -443,6 +443,7 @@ private:
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
     bool kv_split_ = false;
+    bool shard_attn_ = false;
     __nv_bfloat16* peer_attention_ = nullptr;
     bool owns_kv(int layer) const { return !kv_split_ || tp_.rank() == (layer & 1); }
     int local_kv(int layer) const { return kv_split_ ? layer / 2 : layer; }
@@ -456,10 +457,25 @@ private:
         if (!kv_split_) { attention(q,out); return; }
         const int owner = layer & 1;
         const bool here = tp_.rank() == owner;
-        if (here) attention(q,out);
-        // Local K/V already persisted. Reuse QKV storage for peer queries.
-        launch_rdma_tp2_copy(tp_.rdma_dev(), q, size_t(rows)*qkv_dim*2, 1-owner, main_stream_);
-        if (here) attention(q,peer_attention_);
+        // Index projections are dead here. The TP2 index scratch has D
+        // elements per row and is disjoint from attention output and TopK.
+        // Sequence-parallel DSA is disabled for sharded KV, so its events
+        // are available. Join before the next collective or scratch reuse.
+        auto* remote = q;
+        if (shard_attn_ && rows >= 64 && q_dim == 4096 && qkv_dim == 4608 &&
+            weights_.cfg.dim >= qkv_dim && tp_.rdma_dev().cap >= 8192) {
+            if (here) remote = scratch_.idx_q_norm;
+            NC_CUDA_CHECK(cudaEventRecord(dsa_local_ready_ev_, main_stream_));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, dsa_local_ready_ev_, 0));
+            launch_rdma_tp2_queries(tp_.rdma_dev(), remote, rows, 1-owner, rdma_stream_);
+            NC_CUDA_CHECK(cudaEventRecord(dsa_ag_done_ev_, rdma_stream_));
+            if (here) attention(q, out);
+            NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dsa_ag_done_ev_, 0));
+        } else {
+            if (here) attention(q,out);
+            launch_rdma_tp2_copy(tp_.rdma_dev(), q, size_t(rows)*qkv_dim*2, 1-owner, main_stream_);
+        }
+        if (here) attention(remote,peer_attention_);
         launch_rdma_tp2_copy(tp_.rdma_dev(), here ? peer_attention_ : out,
                              size_t(rows)*q_dim*2, owner, main_stream_);
     }
