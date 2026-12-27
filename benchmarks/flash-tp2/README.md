@@ -39,6 +39,10 @@ Rates are aggregate tokens/s. Coding rates pool output after the first token ove
 
 ¹ C's first four-stream trial included a stream that reported 400 tokens but emitted only 132 visible characters, followed by 11.36 seconds of silence. The recorded rate includes that suspect trial. The other two four-stream trials ran at 98.7 and 95.8 tokens/s. Thirteen additional requests did not reproduce the stall. C's single-stream result also varied from 45.0 to 58.8 tokens/s. Across coding trials 1 and 2, accepted drafts as a fraction of drafted tokens were 47.1%, 48.4% and 46.1% for A, B and C respectively. Trial 0 lacked separate draft counters for each coding batch.
 
+### Post-restart checks
+
+The pair was returned to B and passed OCR, tool calling, three-turn cache reuse and four independent 24,254-token retrieval requests. In a separate 13-request streaming replay on B, one response stopped delivering content after 158 characters, 11.20 seconds before closing, despite reporting 400 tokens. No such gap occurred in B's 21 timed coding requests. The issue can occur with paired verification disabled. Twelve subsequent direct engine requests each returned 400 tokens and normal-length output, so the cause remains unconfirmed. Treat these rates as engine throughput. They do not measure useful code delivered to the user. The replay script now rejects long silent endings.
+
 ### Repeating the measurements
 
 Run on a freshly started, idle server. Supply a base URL without the API suffix. The runner uses the standard library, generates the matched request bodies, and checks retrieval answers, cold caches, stream endings and generation counters. It rejects coding responses with more than one second of trailing silence. It never executes generated code.
