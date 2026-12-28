@@ -20,7 +20,23 @@ This [palmsnipe fork](https://github.com/palmsnipe/NemoChonk-Engine) extends [Mi
 
 **Choose Profile B for long conversations.** It provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
 
-**Choose upstream for faster cold prompts.** At four streams, Profile B delivered similar aggregate coding decode and about 15% lower cold prefill throughput. Profile B combines overlapped query transfers with batched direct-answer prefixes. Paired speculative verification stays off.
+### Flash TP2 v0.2.0 · Faster follow-ups after tool calls
+
+Flash now keeps client-supplied reasoning across turns and resumes GPU drafting after restoring a completed generation. In three simulated ten-tool histories, the next turn reused **99.84%** of input tokens. Median time to first token fell from **2,359 ms to 122 ms**. Clients must send the relevant history back unchanged to benefit. Set `NC_DROP_OLD_REASONING=1` to restore the previous handling of older reasoning.
+
+| Profile B on two Sparks | tp2-v0.1.0 | tp2-v0.2.0 |
+|---|---:|---:|
+| Decode after a cached tool header, one request | 32.37 tok/s | 51.61 tok/s |
+| Coding decode, one request | 44.02 tok/s | 47.13 tok/s |
+| Coding decode, two requests | 68.61 tok/s | 70.76 tok/s |
+| Coding decode, four requests | 99.45 tok/s | 100.61 tok/s |
+| Cold 16K prefill, four requests | 2,476 tok/s | 2,516 tok/s |
+
+The largest gain was specific to tool-call recovery. Coding rates pool three batches per concurrency. Cold prefill uses one batch per concurrency. All 18 exact-answer checks passed, but long greedy replies varied between cold and cached requests. See the [matched results, replay instructions and limitations](benchmarks/flash-tp2/v0.2.0/).
+
+### Earlier comparison with MiaAI-Lab’s unsharded engine
+
+In the original v0.1.0 study, Profile B delivered similar aggregate coding decode and about 15% lower cold prefill throughput at four streams. Profile B combines overlapped query transfers with batched direct-answer prefixes. Paired speculative verification stays off.
 
 | Requests | Upstream decode (tok/s) | Profile B decode (tok/s) | Upstream coding TTFT | Profile B coding TTFT | Upstream 16K prefill (tok/s) | Profile B 16K prefill (tok/s) |
 |---:|---:|---:|---:|---:|---:|---:|

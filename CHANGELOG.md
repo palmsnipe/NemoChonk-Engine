@@ -1,6 +1,14 @@
 # Changelog
 
-All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
+## tp2-v0.2.0 — 2026-12-28
+
+This release integrates six changes from [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) into the Flash TP2 fork.
+
+- MiaDash Agent preserved supplied reasoning across user turns ([#42](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/42)) and ordered prefill token uploads on the main CUDA stream ([#43](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/43)). Set `NC_DROP_OLD_REASONING=1` to drop older reasoning as before.
+- GarrettFaucher restored GPU drafting when a reply resumes from a generation checkpoint ([#47](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/47)).
+- Alexbob0 fixed five-row K=4 verification coverage and hardened expert selection against NaNs ([#51](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/51)).
+- csillag bounded KV reservations at the context limit ([#54](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/54)) and isolated KV allocation failures to the affected request ([#55](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/55)). The completions endpoint now returns an error for failed generations.
+- [Two-Spark benchmarks](benchmarks/flash-tp2/v0.2.0/) show improved tool-history reuse and faster resumed decode. Long greedy outputs can vary between cache paths. The 4M profile remains opt-in.
 
 ## tp2-v0.1.0 — Flash on two DGX Sparks
 

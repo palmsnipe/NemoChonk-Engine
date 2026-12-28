@@ -2,6 +2,8 @@
 
 These measurements cover the same pair of headless GB10 systems and the same FITQ2 3.5 bpw weights, four slots, 1,048,576-token session limit and rank-1 vision. Each sharded profile borrowed 2,044 MiB per rank from spark-attic. All profiles used a 5 GiB engine reserve and the same external memory watchdogs.
 
+See the [v0.2.0 comparison with v0.1.0](v0.2.0/) for the latest tool-call, cache, throughput and repeatability results. The studies below cover the original v0.1.0 profiles.
+
 ## Matched workloads
 
 [throughput.csv](throughput.csv) contains one batch per workload and concurrency for each profile. The upstream run is [MiaAI-Lab at 8300e53](https://github.com/MiaAI-Lab/NemoChonk-Engine/commit/8300e537c9aa4bb173a377a2aa1d9ed9573b34b1). The two intermediate rows per workload use sharding before the direct-answer fix. `sharded-4m-prefix` is the prefix-fix baseline at `2ed3978`. The final run reused the live deployment. The recorded input cache count was zero for each coding and cold retrieval batch. The counts and request hashes were checked against the saved upstream run. The SHA-256 values identify the sorted JSON request bodies before inserting the model ID.
