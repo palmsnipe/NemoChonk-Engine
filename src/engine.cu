@@ -13443,7 +13443,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
             if (cur_len > 0) {
                 set_moe_prefill_allow_persist_l2((cnt_decoding == 0) && (!tp_.active() || ((prefill_numeric_mode_tag_ & 0x100u) != 0)));
-                if (!ensure_slot_kv_pages(pf_slot, pos + cur_len + 2, main_stream_)) {
+                if (!ensure_slot_kv_pages(pf_slot, nc::prefill_kv_tokens(pos, cur_len, slots_[pf_slot].max_seq_len),
+                                          main_stream_)) {
                     // Round 28 Bet 1 (Guard 6): Under KV pressure, retry smaller page-aligned chunks before stalling
                     int fb_len = 0;
                     if (use_cursor_now && cur_len > 256) {

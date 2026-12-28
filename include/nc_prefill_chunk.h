@@ -38,4 +38,10 @@ inline bool is_intermediate_checkpoint(int pos, int prompt_len, int chunk_sz, in
     return pos == turn_pos || (pos + chunk_sz >= prompt_len && pos % PREFILL_PAGE_TOKENS == 0);
 }
 
+// KV tokens to reserve before a prefill chunk that starts at pos: the chunk and two more, but never more than the
+// slot's window. A request past it cannot get pages however many are free.
+inline int prefill_kv_tokens(int pos, int cur_len, int max_seq_len) {
+    return std::min(pos + cur_len + 2, max_seq_len);
+}
+
 } // namespace nc
