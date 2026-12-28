@@ -2085,6 +2085,9 @@ def make_handler(
                 stats: dict[str, Any] = {}
                 last_token: int | None = None
                 for ev in client.stream_tokens(req):
+                    if "error" in ev:
+                        self._send_json(500, {"error": {"message": str(ev["error"]), "type": "server_error"}})
+                        return
                     if "token" in ev:
                         last_token = int(ev["token"])
                         if last_token != tokenizer.eos_id:

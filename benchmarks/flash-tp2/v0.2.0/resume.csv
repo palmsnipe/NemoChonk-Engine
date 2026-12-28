@@ -1,0 +1,4 @@
+seed,ref_tok_s,pr_tok_s,gain_pct,ref_drafted,pr_drafted,pr_accepted,ref_cached,pr_cached,outputs_match
+7431,32.1506,49.6458,54.4164,0,183,90,100,100,False
+7432,32.4957,52.6715,62.0876,0,190,99,100,100,False
+7433,32.4707,52.6191,62.051,0,181,96,100,100,False

@@ -144,6 +144,23 @@ static void test_exact_hit() {
     assert(nc::next_prefill_chunk_len(n, n, 4096, nc::turn_checkpoint_pos(p, n)) == 0);
 }
 
+// A prompt of the greatest length the server accepts (window - 1) must not ask for more than the window: no
+// number of pages covers that, so the prefill would be retried for ever.
+static void test_kv_tokens_stay_within_the_window() {
+    const int window = 8192;
+    assert(nc::prefill_kv_tokens(0, 1000, window) == 1002);
+    for (int chunk_sz : {256, 1000, 1024, 4096}) {
+        const Tokens p(window - 1, 9);
+        const int n = static_cast<int>(p.size());
+        for (int pos = 0; pos < n;) {
+            const int len = nc::next_prefill_chunk_len(pos, n, chunk_sz, -1);
+            const int need = nc::prefill_kv_tokens(pos, len, window);
+            assert(need >= pos + len && need <= window);
+            pos += len;
+        }
+    }
+}
+
 // Checks that hold for any prompt. `max_checkpoints` includes the one at the end of the prompt.
 static void check_prefill(const Prefill& r, int n, int cached, int turn_pos, int max_checkpoints) {
     int covered = cached;
@@ -195,5 +212,6 @@ int main() {
     test_long_multi_turn_chat();
     test_follow_up_turn();
     test_exact_hit();
+    test_kv_tokens_stay_within_the_window();
     test_random_prompts();
 }

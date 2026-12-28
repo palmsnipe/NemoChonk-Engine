@@ -1,0 +1,11 @@
+build,test,turn,requests,correct,input_tokens,cached_tokens,cache_pct,median_ttft_ms
+ref,direct,1,4,4,16800,0,0.0,4473.9
+ref,direct,2,4,4,16848,16792,99.6676,385.5
+ref,direct,3,4,4,16896,16840,99.6686,406.95
+ref,10 tool history,1,3,3,15868,0,0.0,2181.6023
+ref,10 tool history,2,3,3,15691,0,0.0,2358.5122
+pr,direct,1,4,4,16800,0,0.0,4500.8
+pr,direct,2,4,4,16848,16792,99.6676,411.25
+pr,direct,3,4,4,16896,16840,99.6686,380.85
+pr,10 tool history,1,3,3,15868,0,0.0,2207.9311
+pr,10 tool history,2,3,3,15985,15960,99.8436,121.869

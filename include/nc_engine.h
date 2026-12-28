@@ -33,6 +33,7 @@ struct GenerationStats {
     int copy_len_acc[4]      = {0, 0, 0, 0};
     double prefill_ms        = 0.0;
     double decode_ms         = 0.0;
+    const char* error        = nullptr; // set: the session ended without a complete reply
     double prefill_tok_s() const {
         int uncached = prompt_tokens - cached_tokens;
         int eff = (uncached > 0) ? uncached : prompt_tokens;

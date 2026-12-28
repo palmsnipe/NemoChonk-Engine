@@ -8922,7 +8922,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
-        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/4, R, long_ctx,
+        // Every lane runs >=2 rows (K>=1), so max single-lane rows is min(max_row_chk, R - 2*(B-1)) (up to 5 when k4=1).
+        const int trunk_max_rows = std::min(max_row_chk, std::max(2, R - 2 * (B - 1)));
+        emit_trunk_dev_kernels_flash_tp(B, trunk_max_rows, R, long_ctx,
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         launch_rdma_dist_global_max_f32(
@@ -10464,12 +10466,17 @@ bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cuda
 
     while (static_cast<int>(sp.size()) < needed_pages) {
         while (kv_pool_.free_list.empty()) {
-            if (!evict_one_global_prefix()) {
-                return false;
-            }
+            if (!evict_one_global_prefix()) break;
         }
         uint32_t phys = kv_pool_.alloc_page();
-        if (phys == UINT32_MAX) return false;
+        if (phys == UINT32_MAX) {
+            // give back what this call took: the device table never learns of these pages
+            while (static_cast<int>(sp.size()) > old_pages) {
+                kv_pool_.dec_ref(sp.back());
+                sp.pop_back();
+            }
+            return false;
+        }
         sp.push_back(phys);
     }
     tp_sync_slot_table(slot_idx, old_pages, stream);
@@ -10697,8 +10704,9 @@ GenerationStats NemoChonkEngine::generate(
                 }
             }
             NC_CUDA_CHECK(cudaMalloc(&d_img_embed_idx_full, prompt_ids.size() * sizeof(int)));
-            NC_CUDA_CHECK(cudaMemcpy(d_img_embed_idx_full, h_img_idx.data(),
-                                     prompt_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpyAsync(d_img_embed_idx_full, h_img_idx.data(),
+                                          prompt_ids.size() * sizeof(int),
+                                          cudaMemcpyHostToDevice, main_stream_));
         }
     }
 
@@ -10714,9 +10722,10 @@ GenerationStats NemoChonkEngine::generate(
             std::fprintf(stderr, "[error] KV page pool exhausted during generate() prefill at pos=%d\n", pos);
             break;
         }
-        NC_CUDA_CHECK(cudaMemcpy(
+        NC_CUDA_CHECK(cudaMemcpyAsync(
             scratch_.d_tokens, prompt_ids.data() + pos,
-            cur_len * sizeof(int), cudaMemcpyHostToDevice));
+            static_cast<size_t>(cur_len) * sizeof(int),
+            cudaMemcpyHostToDevice, main_stream_));
         const int* chunk_img_idx = d_img_embed_idx_full ? (d_img_embed_idx_full + pos) : nullptr;
         forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                       chunk_img_idx, d_all_img_embeds, SLOT);
@@ -10797,7 +10806,8 @@ GenerationStats NemoChonkEngine::generate(
             break;
         }
         if (mtp_k == 0) {
-            NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, &cur_tok, sizeof(int), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, &cur_tok, sizeof(int),
+                                          cudaMemcpyHostToDevice, main_stream_));
             forward_trunk(scratch_.d_tokens, 1, false, scratch_.final_hidden, nullptr, nullptr, SLOT);
             run_lm_head_logits(scratch_.final_hidden, 1, false, 0, 0);
             launch_sample_token(scratch_.logits_f32, weights_.cfg.vocab_size,
@@ -10817,7 +10827,8 @@ GenerationStats NemoChonkEngine::generate(
                                         (has_mxfp4_draft || weights_.pca_draft_head.enabled));
 
             for (int d = 0; d < mtp_k; ++d) {
-                NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, &verify_window[d], sizeof(int), cudaMemcpyHostToDevice));
+                NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, &verify_window[d], sizeof(int),
+                                              cudaMemcpyHostToDevice, main_stream_));
                 forward_mtp_layer(scratch_.d_tokens, scratch_.mtp_hidden, 1,
                                   mtp_base_pos + d, scratch_.mtp_hidden, nullptr, nullptr, SLOT);
 
@@ -10850,7 +10861,9 @@ GenerationStats NemoChonkEngine::generate(
 
             int W = mtp_k + 1;
             int pos_before = st.cur_pos;
-            NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, verify_window, W * sizeof(int), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, verify_window,
+                                          static_cast<size_t>(W) * sizeof(int),
+                                          cudaMemcpyHostToDevice, main_stream_));
             forward_trunk(scratch_.d_tokens, W, true, scratch_.final_hidden, nullptr, nullptr, SLOT);
             run_lm_head_logits(scratch_.final_hidden, W, false, 0, 0);
 
@@ -11986,6 +11999,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool mtp_synced   = false;
         bool restored_exact_prompt = false;
         bool close_think_next = false;
+        std::chrono::steady_clock::time_point no_pages_since{}; // since when prefill has had no KV pages
 
         // Per-session prefix & adaptive speculative decoding state
         std::vector<int> committed_tokens;
@@ -13435,7 +13449,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
             if (cur_len > 0) {
                 set_moe_prefill_allow_persist_l2((cnt_decoding == 0) && (!tp_.active() || ((prefill_numeric_mode_tag_ & 0x100u) != 0)));
-                if (!ensure_slot_kv_pages(pf_slot, pos + cur_len + 2, main_stream_)) {
+                if (!ensure_slot_kv_pages(pf_slot, nc::prefill_kv_tokens(pos, cur_len, slots_[pf_slot].max_seq_len),
+                                          main_stream_)) {
                     // Round 28 Bet 1 (Guard 6): Under KV pressure, retry smaller page-aligned chunks before stalling
                     int fb_len = 0;
                     if (use_cursor_now && cur_len > 256) {
@@ -13450,7 +13465,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     cur_len = fb_len;
                     next_chunk_is_last = (cur_len > 0) && (pos + cur_len < prompt_len) &&
                                          ((prompt_len - (pos + cur_len)) <= std::min(chunk_sz, 2048));
+                    if (cur_len == 0) {
+                        // no chunk fits. Wait for others to free pages, but end this session when there are none,
+                        // or after 30 s (all of them may be waiting). -1: nothing below runs, the session may be gone
+                        cur_len = -1;
+                        const auto now = std::chrono::steady_clock::now();
+                        if (sess.no_pages_since == std::chrono::steady_clock::time_point{}) sess.no_pages_since = now;
+                        int others = 0;
+                        for (int s = 0; s < num_slots; ++s) if (s != pf_slot && active[s]) others++;
+                        if (others == 0 || now - sess.no_pages_since >= std::chrono::seconds(30)) {
+                            sess.stats.error = "no free KV pages";
+                            finish_session(pf_slot);
+                        }
+                    }
                 }
+                if (cur_len > 0) sess.no_pages_since = {};
             }
 
             const bool start_small_cursor =
@@ -13530,14 +13559,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
             } else if (cur_len > 0) {
-                NC_CUDA_CHECK(cudaMemcpy(
+                NC_CUDA_CHECK(cudaMemcpyAsync(
                     scratch_.d_tokens, sess.req.prompt_ids.data() + pos,
-                    cur_len * sizeof(int), cudaMemcpyHostToDevice));
+                    static_cast<size_t>(cur_len) * sizeof(int),
+                    cudaMemcpyHostToDevice, main_stream_));
                 const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, cur_len, next_chunk_is_last);
-            } else {
+            } else if (cur_len == 0) {
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, 0, false);
             }
         }
@@ -13550,6 +13580,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         for (int s = 0; s < num_slots; ++s) {
             if (active[s] && active[s]->prefill_done) {
                 if (slots_[s].cur_pos + 1 >= slots_[s].max_seq_len) {
+                    finish_session(s);
+                } else if (paged_kv_enabled_ && !ensure_slot_kv_pages(
+                               s, std::min(slots_[s].cur_pos + 2, slots_[s].max_seq_len), main_stream_)) {
+                    // every lane writes at cur_pos, drafting or not: without a page for it the session ends
+                    active[s]->stats.error = "no free KV pages";
                     finish_session(s);
                 } else {
                     dec_slots.push_back(s);
@@ -15320,32 +15355,26 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             st.cur_pos = pos_before[b] + committed_count[b];
 
             // Schedule exact unified MTP KV catch-up rows j = g .. c-1 (handles pure-copy g=0, pure-MTP g=k, and hybrid g=2!)
+            // A stopped lane needs them too: finish_session publishes its prefix, and one saved without them
+            // turns GPU drafting off for every later turn that resumes from it.
             if (sess.mtp_synced && max_mtp_k > 0) {
                 const int g = gpu_drafted_k[b];
                 const int c = committed_count[b];
-                if (!stopped) {
-                    if (c > g) {
-                        const int n_cu = c - g;
-                        catchup_lanes.push_back(SpecLane{s, total_catchup_rows, n_cu, mtp_base_pos[b] + g});
-                        for (int j = g; j < c; ++j) {
-                            const __nv_bfloat16* src_h = (j == 0)
-                                ? sess.d_mtp_hidden
-                                : (scratch_.final_hidden + static_cast<size_t>(r0 + j - 1) * D);
-                            NC_CUDA_CHECK(cudaMemcpyAsync(
-                                scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + (j - g)) * D,
-                                src_h, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-                            h_catchup_toks.push_back(verify_window[b][j]);
-                        }
-                        total_catchup_rows += n_cu;
+                if (c > g) {
+                    const int n_cu = c - g;
+                    catchup_lanes.push_back(SpecLane{s, total_catchup_rows, n_cu, mtp_base_pos[b] + g});
+                    for (int j = g; j < c; ++j) {
+                        const __nv_bfloat16* src_h = (j == 0)
+                            ? sess.d_mtp_hidden
+                            : (scratch_.final_hidden + static_cast<size_t>(r0 + j - 1) * D);
+                        NC_CUDA_CHECK(cudaMemcpyAsync(
+                            scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + (j - g)) * D,
+                            src_h, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                        h_catchup_toks.push_back(verify_window[b][j]);
                     }
-                    st.mtp_pos = mtp_base_pos[b] + c;
-                } else {
-                    if (c > g) {
-                        sess.mtp_synced = false; // Terminal stop skipped catch-up; mark unsynced for gen_ckpt safety
-                    } else {
-                        st.mtp_pos = mtp_base_pos[b] + c;
-                    }
+                    total_catchup_rows += n_cu;
                 }
+                st.mtp_pos = mtp_base_pos[b] + c;
             }
         }
 
