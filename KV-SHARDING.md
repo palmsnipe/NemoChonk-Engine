@@ -1,6 +1,6 @@
 # Experimental Flash FITQ2 TP2 KV sharding
 
-This branch targets two headless GB10 Sparks connected by the existing RDMA transport. It uses the same FITQ2 weights and FP8 KV and index formats. The ordinary unsharded path remains the default.
+This fork targets two headless GB10 Sparks connected by the existing RDMA transport. It uses the same FITQ2 weights and FP8 KV and index formats. The ordinary unsharded path remains the default.
 
 Each sequence still uses one shared page table with 256 tokens per logical page. The even-numbered sparse attention layers live on rank 0 and the odd ones on rank 1. Rank 0 also owns the draft layer. Vision stays on rank 1. Both ranks project queries and outputs as before. The owner runs attention for each half and transfers the peer query and result over RDMA. This adds two synchronization points per attention layer. Sharded execution skips the replicated-cache sequence-parallel prefill and row-parallel draft cache paths.
 
@@ -25,6 +25,8 @@ export NC_TP2_SHARD=1 NC_KV_POOL_PAGES=16384 MAX_BATCH=8192
 export MAX_SLOTS=4 MAX_SEQ_LEN=1048576 NC_FITQ2_TP2_VISION_RANK1=1
 export MEM_CHECK=1 MEM_NEED_GIB=117 NC_SPARK_MEM_RESERVE_GIB=5
 export WORKER_BIN_SUBDIR=.cache/nemochonk-sharded/worker-bin
+# Profile B from the two-Spark benchmarks
+export NC_SHARD_ATTN=1 NC_SHARD_PACK=1 NC_SHARD_SPEC=0
 DRY_RUN=1 ./start-flash-fitq-tp2.sh
 ```
 

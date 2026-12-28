@@ -14,26 +14,25 @@ A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scrat
 
 ---
 
-## Experimental Flash on two Sparks
+## Flash FITQ2 on two DGX Sparks
 
-This branch extends [MiaAI-Lab’s engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) with opt-in layer-wise KV sharding and spark-attic support for **Flash FITQ2 3.5 bpw**. It also restores text-only direct-answer prefix reuse. The original unsharded launcher settings remain the default.
+This [palmsnipe fork](https://github.com/palmsnipe/NemoChonk-Engine) extends [MiaAI-Lab’s engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) with optional layer-wise KV sharding and spark-attic support for NemoChonk Flash 422B FITQ2 3.5 bpw. The standard launcher still defaults to upstream’s unsharded configuration.
 
-**Choose the 4M profile for multiple long conversations.** The two Sparks share 4,194,304 tokens, 2.56 times the upstream pool of 1,638,400. Both profiles allow four concurrent sessions and up to 1,048,576 tokens per session, including output. The pool also serves speculative decoding and checkpoints. The 4M allocation passed full-buffer tests, but four simultaneous million-token conversations have not been tested.
+**Choose Profile B for long conversations.** It provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
 
-**Choose upstream for faster cold prompts.** These are paired runs on the same two GB10 Sparks with identical requests. Decode is aggregate coding throughput. Prefill and time to first token (TTFT) are from separate cold retrieval prompts of about 16K tokens per request.
+**Choose upstream for faster cold prompts.** At four streams, Profile B delivered similar aggregate coding decode and about 15% lower cold prefill throughput. Profile B combines overlapped query transfers with batched direct-answer prefixes. Paired speculative verification stays off.
 
-| Flash FITQ2 | Requests | Decode (tok/s) | Prefill (tok/s) | Median TTFT (s) |
-|---|---:|---:|---:|---:|
-| Upstream | 1 | 47.72 | 2,925 | 5.60 |
-| Sharded 4M | 1 | 45.39 | 2,524 | 6.49 |
-| Upstream | 2 | 73.33 | 2,893 | 8.48 |
-| Sharded 4M | 2 | 65.29 | 2,463 | 11.48 |
-| Upstream | 4 | 100.88 | 2,904 | 19.63 |
-| Sharded 4M | 4 | 97.38 | 2,463 | 21.66 |
+| Requests | Upstream decode (tok/s) | Profile B decode (tok/s) | Upstream coding TTFT | Profile B coding TTFT | Upstream 16K prefill (tok/s) | Profile B 16K prefill (tok/s) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 46.57 | 44.64 | 169 ms | 204 ms | 2,914 | 2,540 |
+| 2 | 67.61 | 69.76 | 211 ms | 246 ms | 2,901 | 2,533 |
+| 4 | 99.24 | **101.61** | 275 ms | **294 ms** | 2,902 | 2,453 |
 
-**Follow-up latency.** In a separate four-chat test, the first follow-up reused 4,199 of 4,213 tokens. Median TTFT dropped from 7.26 s to 0.38 s compared with the earlier sharded build. The cold first turn went from 4.41 s to 4.62 s. This comparison isolates the prefix fix within the fork.
+The same two GB10 Sparks ran both profiles. Decode pools three seeded coding batches per concurrency, with 400 output tokens per request and reasoning off. Time to first token (TTFT) is the median of the batch medians. Cold prefill uses one separate retrieval batch per concurrency. The small decode differences need more trials to establish a reliable lead.
 
-Read the [sharding setup and safeguards](KV-SHARDING.md) before enabling the experimental profiles. The measured deployment uses two headless Sparks, 2,044 MiB of spark-attic per rank, worker-side vision, a 5 GiB engine reserve and external watchdogs on both hosts. [Benchmark method and CSV results](benchmarks/flash-tp2/) cover upstream, 3M, 4M and the final prefix fix. Each throughput row represents one batch.
+**Streaming and cache reuse.** Direct-answer follow-ups reused 4,199 of 4,213 tokens in a longer chat. The HTTP frontend now recovers source code following a stray tool-call marker. In a separate post-fix check, all 17 streams reached 400 tokens, with at most 138 ms between visible chunks. The table above uses the original engine timings.
+
+[Read the setup and safeguards](KV-SHARDING.md) before enabling sharding. Both hosts need spark-attic and external memory watchdogs. The measured configuration used 2,044 MiB of spark-attic per rank, worker-side vision and a 5 GiB engine reserve. See the [benchmark methodology, CSV results and replay instructions](benchmarks/flash-tp2/) for the other profiles and validation limits.
 
 ---
 
