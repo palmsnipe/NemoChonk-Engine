@@ -10697,8 +10697,9 @@ GenerationStats NemoChonkEngine::generate(
                 }
             }
             NC_CUDA_CHECK(cudaMalloc(&d_img_embed_idx_full, prompt_ids.size() * sizeof(int)));
-            NC_CUDA_CHECK(cudaMemcpy(d_img_embed_idx_full, h_img_idx.data(),
-                                     prompt_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpyAsync(d_img_embed_idx_full, h_img_idx.data(),
+                                          prompt_ids.size() * sizeof(int),
+                                          cudaMemcpyHostToDevice, main_stream_));
         }
     }
 
@@ -10714,9 +10715,10 @@ GenerationStats NemoChonkEngine::generate(
             std::fprintf(stderr, "[error] KV page pool exhausted during generate() prefill at pos=%d\n", pos);
             break;
         }
-        NC_CUDA_CHECK(cudaMemcpy(
+        NC_CUDA_CHECK(cudaMemcpyAsync(
             scratch_.d_tokens, prompt_ids.data() + pos,
-            cur_len * sizeof(int), cudaMemcpyHostToDevice));
+            static_cast<size_t>(cur_len) * sizeof(int),
+            cudaMemcpyHostToDevice, main_stream_));
         const int* chunk_img_idx = d_img_embed_idx_full ? (d_img_embed_idx_full + pos) : nullptr;
         forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                       chunk_img_idx, d_all_img_embeds, SLOT);
@@ -10797,7 +10799,8 @@ GenerationStats NemoChonkEngine::generate(
             break;
         }
         if (mtp_k == 0) {
-            NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, &cur_tok, sizeof(int), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, &cur_tok, sizeof(int),
+                                          cudaMemcpyHostToDevice, main_stream_));
             forward_trunk(scratch_.d_tokens, 1, false, scratch_.final_hidden, nullptr, nullptr, SLOT);
             run_lm_head_logits(scratch_.final_hidden, 1, false, 0, 0);
             launch_sample_token(scratch_.logits_f32, weights_.cfg.vocab_size,
@@ -10817,7 +10820,8 @@ GenerationStats NemoChonkEngine::generate(
                                         (has_mxfp4_draft || weights_.pca_draft_head.enabled));
 
             for (int d = 0; d < mtp_k; ++d) {
-                NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, &verify_window[d], sizeof(int), cudaMemcpyHostToDevice));
+                NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, &verify_window[d], sizeof(int),
+                                              cudaMemcpyHostToDevice, main_stream_));
                 forward_mtp_layer(scratch_.d_tokens, scratch_.mtp_hidden, 1,
                                   mtp_base_pos + d, scratch_.mtp_hidden, nullptr, nullptr, SLOT);
 
@@ -10850,7 +10854,9 @@ GenerationStats NemoChonkEngine::generate(
 
             int W = mtp_k + 1;
             int pos_before = st.cur_pos;
-            NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, verify_window, W * sizeof(int), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, verify_window,
+                                          static_cast<size_t>(W) * sizeof(int),
+                                          cudaMemcpyHostToDevice, main_stream_));
             forward_trunk(scratch_.d_tokens, W, true, scratch_.final_hidden, nullptr, nullptr, SLOT);
             run_lm_head_logits(scratch_.final_hidden, W, false, 0, 0);
 
@@ -13530,9 +13536,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
             } else if (cur_len > 0) {
-                NC_CUDA_CHECK(cudaMemcpy(
+                NC_CUDA_CHECK(cudaMemcpyAsync(
                     scratch_.d_tokens, sess.req.prompt_ids.data() + pos,
-                    cur_len * sizeof(int), cudaMemcpyHostToDevice));
+                    static_cast<size_t>(cur_len) * sizeof(int),
+                    cudaMemcpyHostToDevice, main_stream_));
                 const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
