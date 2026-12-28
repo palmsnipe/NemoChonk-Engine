@@ -41,7 +41,15 @@ Rates are aggregate tokens/s. Coding rates pool output after the first token ove
 
 ### Post-restart checks
 
-The pair was returned to B and passed OCR, tool calling, three-turn cache reuse and four independent 24,254-token retrieval requests. In a separate 13-request streaming replay on B, one response stopped delivering content after 158 characters, 11.20 seconds before closing, despite reporting 400 tokens. No such gap occurred in B's 21 timed coding requests. The issue can occur with paired verification disabled. Twelve subsequent direct engine requests each returned 400 tokens and normal-length output, so the cause remains unconfirmed. Treat these rates as engine throughput. They do not measure useful code delivered to the user. The replay script now rejects long silent endings.
+The pair was returned to B and passed OCR, tool calling, three-turn cache reuse and four independent 24,254-token retrieval requests. In a separate 13-request streaming replay on B, one response stopped delivering content after 158 characters, 11.20 seconds before closing, despite reporting 400 tokens. No such gap occurred in B's 21 timed coding requests. The issue can occur with paired verification disabled. Twelve subsequent direct engine requests each returned 400 tokens and normal-length output, so those runs alone could not identify the cause. Treat these rates as engine throughput. They do not measure useful code delivered to the user. The replay script now rejects long silent endings.
+
+### Streaming correction (768578a)
+
+On B, continuing the job-scheduling prompt from the last visible sentence reproduced the symptom in two of four streams. Both traces began with a stray Tekken `[TOOL_CALLS]` token followed by Python source. The HTTP parser waited for `[ARGS]` and discarded the source at the token limit. The original timed runs had no raw token traces, so their exact cause cannot be proved retrospectively.
+
+The frontend now checks the first automatic call header before switching to tool parsing. Replaying the two captured failures returned all 1,773 and 1,700 characters respectively, up from zero after the supplied prefix. Across 16 further live continuations, all visible text matched the decoded engine output after excluding control markers. Three replies reached EOS early. This check measures delivery, not code quality.
+
+After restarting only the frontend, the LAN endpoint completed 13 coding requests (batches of 4, 1, 4 and 4) and four continuations. All 17 reached 400 tokens. The largest gap between visible chunks was 138 ms and the longest delay from last content to stream close was 51 ms. These checks exclude time to first token. Vision OCR, streamed tool calls, three-turn cache reuse and four independent 24,254-token retrievals passed. The historical throughput measurements above are unchanged.
 
 ### Repeating the measurements
 
