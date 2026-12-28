@@ -564,6 +564,8 @@ void launch_rdma_gather_rows_f32_to_root(
     cudaStream_t stream);
 
 // Direct ConnectX-7 Broadcast from Rank 0 to all workers (1-hop RDMA write + 8B worker ACK for slot safety).
+void launch_rdma_tp2_queries(const RdmaDevChannel&, void*, int, int, cudaStream_t);
+void launch_rdma_tp2_copy(const RdmaDevChannel&, void*, size_t, int, cudaStream_t);
 void launch_rdma_broadcast_bytes(
     const RdmaDevChannel& ch,
     void* buf,               // [nbytes] read on rank 0, overwritten on workers

@@ -1,0 +1,152 @@
+"""Replay the synthetic Flash TP2 cold batches on an idle server, emitting JSONL."""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import random
+import statistics
+import threading
+import time
+import urllib.request
+
+
+TASKS = (
+    "merge timestamped event queues while deduplicating IDs",
+    "parse a CSV file incrementally with quoted newlines and escaped quotes",
+    "implement a capacity-limited LRU cache with optional expiration",
+    "sort a directed graph in topological order and explain cycles",
+    "implement radix tree prefix completion and removal",
+    "find the shortest route on a weighted grid avoiding obstacles",
+    "schedule jobs on a pool of workers with deadlines and backpressure",
+    "combine sorted streams with lookahead and cancellation by source",
+)
+# Record counts measured with the checkpoint tokenizer. Keeping them fixed
+# makes the workload independent of the installed tokenizer package.
+COUNTS = {
+    111010: 332, 111020: 331, 111021: 333, 111040: 332, 111041: 333, 111042: 332, 111043: 332,
+    121010: 1315, 121020: 1317, 121021: 1316, 121040: 1317, 121041: 1316, 121042: 1315, 121043: 1315,
+}
+
+
+def ledger(seed, target):
+    rng = random.Random(seed)
+    prefix = f"{rng.getrandbits(64):016x} - Distribution centre audit. Read these independent records.\n"
+    suffix = "\nReport only the six digits of the priority code on the single flagged line, without commentary."
+    count = target // 15
+    items = ["books", "coffee", "apples", "pine", "oats", "bolts"]
+    lines = [
+        f"{i} {rng.choice(items)}: {rng.randrange(100, 900)} cartons for depot {rng.randrange(11, 81)}.\n"
+        for i in range(count * 2)
+    ]
+    key = str(rng.randrange(100000, 999999))
+    lines[count // 3] = f"Flagged line. Priority code {key}.\n"
+    return prefix + "".join(lines[:COUNTS[seed]]) + suffix, key
+
+
+def fixture(kind, width, trial, lane):
+    seed = {"warmup": 81000, "code": 101000, "4K": 111000, "16K": 121000}[kind]
+    seed += trial * 1000 + width * 10 + lane
+    expected = None
+    if kind == "warmup":
+        text = f"Warmup {lane}. Explain the water cycle in detail."
+        temp, limit = 1.0, 48
+    elif kind == "code":
+        task = TASKS[(lane + 2 * trial + width) % len(TASKS)]
+        text = (f"Job {seed}. Write a complete Python 3 module to {task}. "
+                "Include type hints, docstrings and six unit tests. Return only Python source.")
+        temp, limit = 0.7, 400
+    else:
+        text, expected = ledger(seed, 4096 if kind == "4K" else 16384)
+        temp, limit = 0.0, 24
+    return dict(messages=[dict(role="user", content=text)], max_tokens=limit, seed=seed,
+                stream=True, stream_options=dict(include_usage=True), temperature=temp,
+                top_p=1.0, min_p=0.005, reasoning_effort="high" if kind == "warmup" else "none",
+                enable_thinking=kind == "warmup"), expected
+
+
+def request(base, model, barrier, item):
+    body, expected = item
+    signature = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    req = urllib.request.Request(base + "/v1/chat/completions",
+                                 json.dumps(dict(body, model=model)).encode(),
+                                 {"Content-Type": "application/json"})
+    first, last, usage, finish = None, None, None, None
+    text = []
+    barrier.wait(timeout=10)
+    start = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=270) as response:
+        for raw in response:
+            now = time.perf_counter()
+            if not raw.startswith(b"data:"):
+                continue
+            if raw[5:].strip() == b"[DONE]":
+                break
+            ev = json.loads(raw[5:])
+            if ev.get("error"):
+                raise RuntimeError(ev["error"])
+            usage = ev.get("usage") or usage
+            for choice in ev.get("choices", []):
+                d = choice.get("delta") or {}
+                if d.get("content") or d.get("reasoning_content") or d.get("reasoning"):
+                    first = first or now
+                    last = now
+                text.append(d.get("content") or "")
+                finish = choice.get("finish_reason") or finish
+        else:
+            raise RuntimeError("Truncated stream")
+    end = time.perf_counter()
+    if not first or not usage or finish not in ("stop", "length"):
+        raise RuntimeError("Incomplete response")
+    answer = "".join(text).strip()
+    if expected is not None and answer != expected:
+        raise ValueError(f"Retrieval mismatch for {signature}")
+    if body["max_tokens"] == 400 and (not answer or usage["completion_tokens"] != 400):
+        raise ValueError("Incomplete coding workload")
+    if body["max_tokens"] == 400 and end - last > 1:
+        raise RuntimeError(f"Silent stream tail of {end - last:.3f}s for {signature}")
+    return dict(start=start, first=first, end=end, sha=signature, output=usage["completion_tokens"],
+                prompt=usage["prompt_tokens"], hits=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+
+
+def run(base, model, kind, width, trial):
+    def health():
+        with urllib.request.urlopen(base + "/health", timeout=10) as response:
+            return json.load(response)
+
+    before = health()
+    if before["active_sessions"] or before["pending_requests"]:
+        raise RuntimeError("Use an idle server")
+    barrier = threading.Barrier(width)
+    items = [fixture(kind, width, trial, i) for i in range(width)]
+    with concurrent.futures.ThreadPoolExecutor(width) as pool:
+        rows = list(pool.map(lambda x: request(base, model, barrier, x), items))
+    out = sum(r["output"] for r in rows)
+    if health()["generation_tokens_total"] - before["generation_tokens_total"] != out:
+        raise RuntimeError("Generation count mismatch")
+    if kind != "warmup" and any(r["hits"] != 0 for r in rows):
+        raise RuntimeError("Cold batch requires zero cached tokens")
+    firsts = [r["first"] for r in rows]
+    return dict(kind=kind, width=width, trial=trial, sha=[r["sha"] for r in rows],
+                median_ttft_ms=1000 * statistics.median(r["first"] - r["start"] for r in rows),
+                first_spread_ms=1000 * (max(firsts) - min(firsts)),
+                prefill=sum(r["prompt"] for r in rows) / (max(firsts) - min(r["start"] for r in rows)),
+                decode=(out - width) / (max(r["end"] for r in rows) - min(firsts)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("base", help="HTTP root without /v1")
+    args = parser.parse_args()
+    base = args.base.rstrip("/")
+    with urllib.request.urlopen(base + "/v1/models", timeout=10) as response:
+        model = json.load(response)["data"][0]["id"]
+    plan = [("warmup", n, 0) for n in (1, 2, 4)]
+    plan += [(kind, n, 0) for n in (1, 2, 4) for kind in ("code", "4K", "16K")]
+    plan += [("code", n, j) for j, order in enumerate(((2, 4, 1), (4, 1, 2)), 1) for n in order]
+    for item in plan:
+        print(json.dumps(run(base, model, *item)), flush=True)
+        time.sleep(0.2)
+
+
+if __name__ == "__main__":
+    main()

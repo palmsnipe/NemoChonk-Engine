@@ -6768,6 +6768,85 @@ void launch_rdma_coalesced_allreduce_bf16(
         ch, a_io, static_cast<uint32_t>(count_a), b_io, static_cast<uint32_t>(count_b));
 }
 
+// The reverse leg uses the mesh's gather protocol with rank 0 as sole
+// receiver. ACK after all CTAs finish reading, just like the broadcast leg.
+static __global__ void __launch_bounds__(256) tp2_receive_from_worker(
+    RdmaDevChannel ch, uint4* buf, uint32_t bytes)
+{
+    const uint64_t s=rdma_next_seq(ch);
+    const int slot=rdma_slot(s);
+    const uint32_t tid=blockIdx.x*blockDim.x+threadIdx.x;
+    const uint32_t stride=gridDim.x*blockDim.x;
+    auto* stage=reinterpret_cast<uint4*>(ch.src[slot][1]);
+    if (ch.rank==1) {
+        for (uint32_t i=tid;i<bytes/16;i+=stride) stage[i]=buf[i];
+        rdma_post_grid(ch,s,bytes,RDMA_OP_GATHER_ROOT);
+        rdma_wait_root_ack(ch,s);
+    } else {
+        rdma_wait_workers_on_root(ch,s,ch.num_rails>=2 && bytes>=ch.dual_rail_bytes);
+        for (uint32_t i=tid;i<bytes/16;i+=stride) buf[i]=rdma_ld_cv16(stage+i);
+        rdma_post_grid(ch,s,0u,RDMA_OP_GATHER_ACK);
+    }
+    rdma_finish_grid(ch,s);
+}
+
+// Flash TP2: wire rows contain only the 4096 query elements. Keep the
+// original 4608-element layout on both sides for the unchanged MQA kernels.
+static __global__ void __launch_bounds__(256) tp2_queries(
+    RdmaDevChannel ch, uint4* buf, uint32_t bytes, int sender)
+{
+    const uint64_t s = rdma_next_seq(ch);
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    auto* stage = reinterpret_cast<uint4*>(ch.src[rdma_slot(s)][sender]);
+    if (ch.rank == sender) {
+        for (uint32_t i = tid; i < bytes / 16; i += stride)
+            stage[i] = buf[i + (i / 512) * 64];
+        if (sender == 0) {
+            rdma_post_grid(ch, s, bytes, RDMA_OP_BCAST);
+            rdma_wait_workers_on_root(ch, s, false);
+        } else {
+            rdma_post_grid(ch, s, bytes, RDMA_OP_GATHER_ROOT);
+            rdma_wait_root_ack(ch, s);
+        }
+    } else {
+        const bool dual = ch.num_rails >= 2 && bytes >= ch.dual_rail_bytes;
+        if (sender == 0) rdma_wait_from_root(ch, s, dual);
+        else rdma_wait_workers_on_root(ch, s, dual);
+        for (uint32_t i = tid; i < bytes / 16; i += stride)
+            buf[i + (i / 512) * 64] = rdma_ld_cv16(stage + i);
+        rdma_post_grid(ch, s, 0u, sender == 0 ? RDMA_OP_BCAST_ACK : RDMA_OP_GATHER_ACK);
+    }
+    rdma_finish_grid(ch, s);
+}
+
+void launch_rdma_tp2_queries(const RdmaDevChannel& ch, void* buf, int rows, int sender, cudaStream_t stream) {
+    if (ch.world != 2 || ch.cap < 8192 || uintptr_t(buf) % 16) std::abort();
+    auto* p = static_cast<uint4*>(buf);
+    while (rows > 0) {
+        const int n = std::min(rows, int(ch.cap / 8192));
+        tp2_queries<<<std::min(n * 2, 32), 256, 0, stream>>>(ch, p, n * 8192u, sender);
+        rows -= n;
+        p += n * 576;
+    }
+}
+
+void launch_rdma_tp2_copy(const RdmaDevChannel& ch,void* buf,size_t bytes,int sender,cudaStream_t stream) {
+    if (ch.world!=2 || ch.cap<16 || (bytes%16) || uintptr_t(buf)%16) std::abort();
+    if (sender==0) {
+        launch_rdma_broadcast_bytes(ch,buf,bytes,stream);
+        return;
+    }
+    auto* p=static_cast<uint4*>(buf);
+    while (bytes) {
+        const uint32_t n=bytes > ch.cap ? ch.cap & ~15u : uint32_t(bytes);
+        int b=n<=16384 ? 1 : int((n+4095)/4096);
+        tp2_receive_from_worker<<<b>32 ? 32 : b,256,0,stream>>>(ch,p,n);
+        bytes-=n;
+        p+=n/16;
+    }
+}
+
 void launch_rdma_broadcast_bytes(
     const RdmaDevChannel& ch,
     void* buf,

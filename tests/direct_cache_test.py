@@ -23,7 +23,9 @@ def infer(path, ids, hint=0, limit=1):
                 if "token" in item:
                     tokens.append(item["token"])
                 if item.get("done"):
-                    assert len(tokens) == item["generated_tokens"] == limit, item
+                    assert 1 <= len(tokens) == item["generated_tokens"] <= limit, item
+                    # A real end-of-sequence is legal even with no additional stop IDs.
+                    assert len(tokens) == limit or tokens[-1] == 2, (tokens, item)
                     assert item["prompt_tokens"] == len(ids), item
                     return item
     raise RuntimeError("Engine closed without final usage")
@@ -35,6 +37,7 @@ def test(path, mtp):
         return [1] + [rng.randrange(1200, 99000) for _ in range(size-1)]
     marker = [34, 35]
     passed = []
+    verified_mtp = 0
     def check(cache, ids, hint=0, limit=1):
         stats = infer(path, ids, hint, limit)
         assert stats["cached_tokens"] == cache, (len(ids), cache, stats)
@@ -52,8 +55,10 @@ def test(path, mtp):
         check(size+2, base+marker, 2)
         follow = base+[9, 2005, 10, 7522, 2, 7, 5008, 8]
         stats = check(size, follow+marker, 2, 24)
-        if mtp:
+        # First-token EOS ends the request before any speculative cycle.
+        if mtp and stats["generated_tokens"] > 1:
             assert stats["mtp_drafted"] > 0, stats
+            verified_mtp += 1
         check(len(follow), follow+[3141]+marker, 2)
         # An earlier divergence cannot match either the old state or the suffix.
         changed = base.copy()
@@ -91,6 +96,9 @@ def test(path, mtp):
         with futures.ThreadPoolExecutor(2) as pool:
             list(pool.map(task, range(2)))
     passed.append("two concurrent three-turn sessions")
+    if mtp:
+        assert verified_mtp > 0
+        print("MTP checks",verified_mtp)
     print("PASS", *passed, sep="\n  ")
 
 if __name__ == "__main__":

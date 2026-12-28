@@ -14,7 +14,29 @@ A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scrat
 
 ---
 
-## Supported Models, Modes & Shared KV Pool
+## Flash FITQ2 on two DGX Sparks
+
+This [palmsnipe fork](https://github.com/palmsnipe/NemoChonk-Engine) extends [MiaAI-Lab’s engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) with optional layer-wise KV sharding and spark-attic support for NemoChonk Flash 422B FITQ2 3.5 bpw. The standard launcher still defaults to upstream’s unsharded configuration.
+
+**Choose Profile B for long conversations.** It provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
+
+**Choose upstream for faster cold prompts.** At four streams, Profile B delivered similar aggregate coding decode and about 15% lower cold prefill throughput. Profile B combines overlapped query transfers with batched direct-answer prefixes. Paired speculative verification stays off.
+
+| Requests | Upstream decode (tok/s) | Profile B decode (tok/s) | Upstream coding TTFT | Profile B coding TTFT | Upstream 16K prefill (tok/s) | Profile B 16K prefill (tok/s) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 46.57 | 44.64 | 169 ms | 204 ms | 2,914 | 2,540 |
+| 2 | 67.61 | 69.76 | 211 ms | 246 ms | 2,901 | 2,533 |
+| 4 | 99.24 | **101.61** | 275 ms | **294 ms** | 2,902 | 2,453 |
+
+The same two GB10 Sparks ran both profiles. Decode pools three seeded coding batches per concurrency, with 400 output tokens per request and reasoning off. Time to first token (TTFT) is the median of the batch medians. Cold prefill uses one separate retrieval batch per concurrency. The small decode differences need more trials to establish a reliable lead.
+
+**Streaming and cache reuse.** Direct-answer follow-ups reused 4,199 of 4,213 tokens in a longer chat. The HTTP frontend now recovers source code following a stray tool-call marker. In a separate post-fix check, all 17 streams reached 400 tokens, with at most 138 ms between visible chunks. The table above uses the original engine timings.
+
+[Read the setup and safeguards](KV-SHARDING.md) before enabling sharding. Both hosts need spark-attic and external memory watchdogs. The measured configuration used 2,044 MiB of spark-attic per rank, worker-side vision and a 5 GiB engine reserve. See the [benchmark methodology, CSV results and replay instructions](benchmarks/flash-tp2/) for the other profiles and validation limits.
+
+---
+
+## Upstream defaults for supported models and shared KV pools
 
 All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Indexer pool** (`256` tokens/page) with copy-on-write (COW) prefix sharing across concurrent sessions. Every session can grow up to **`max_seq_len`** (default **`1,048,576`** / `1M` on Flash) drawn from the shared pool.
 
@@ -25,7 +47,7 @@ All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Index
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
 
-> **Shared KV Pool math (Flash-422B):** Sparse MQA uses `attn_n_kv_heads=1` across **13 layers** (`12` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`8,580 B/tok`** = **`2.0947 MiB` per 256-token page**, replicated on every TP rank.
+> **Shared KV pool math for unsharded Flash-422B** Sparse MQA uses `attn_n_kv_heads=1` across **13 layers** (`12` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`8,580 B/tok`** = **`2.0947 MiB` per 256-token page**, replicated on every TP rank.
 >
 > **Vision rank-1 offload:** On Flash TP=2 and TP=4 (`NC_FITQ2_TP2_VISION_RANK1=1`, default ON), the ~`3.16 GiB` BF16 Pixtral Vision encoder lives on **rank 1 (`spark2`)** to free unified RAM on the API/NFS head node (`spark1`). Rank 0 invokes it over remote `TpOp::VISION_ENCODE` RPC — **`/health` reporting `"vision": false` on rank 0 is expected** and Vision remains fully enabled.
 >

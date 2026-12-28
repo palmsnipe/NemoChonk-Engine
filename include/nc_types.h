@@ -292,7 +292,9 @@ struct PrefixCheckpoint {
 //     kv_base  : [9, page_capacity, 135168] uint8 (256 rows x 528 B per page)
 //     idx_base : [9, page_capacity,  33792] uint8 (existing planar IndexPage!)
 //     d_tables : [max_slots, table_stride]  uint32 (logical_page -> physical_page)
+struct AtticKV;
 struct KvPagePool {
+    AtticKV* attic = nullptr;
     uint8_t*  kv_base        = nullptr;
     uint8_t*  idx_base       = nullptr;
     uint32_t* d_page_tables  = nullptr;

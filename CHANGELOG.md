@@ -2,6 +2,15 @@
 
 All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
 
+## tp2-v0.1.0 — Flash on two DGX Sparks
+
+First release of the palmsnipe fork, based on [MiaAI-Lab’s engine at 8300e53](https://github.com/MiaAI-Lab/NemoChonk-Engine/commit/8300e537c9aa4bb173a377a2aa1d9ed9573b34b1).
+
+- Added opt-in 3M and 4M shared KV profiles with layer sharding, spark-attic and vision on the worker.
+- Restored direct-answer prefix reuse. Profile B overlaps query transfers and batches short direct-answer prompts. Paired verification remains experimental and off by default.
+- Fixed silent code responses after a stray tool-call marker in the OpenAI and Anthropic chat frontends.
+- Added [configuration and guard requirements](KV-SHARDING.md) and [two-Spark benchmarks and validation](benchmarks/flash-tp2/). Standard launcher defaults are unchanged.
+
 ## v1.04 — 2026-12-26
 
 ### Added
