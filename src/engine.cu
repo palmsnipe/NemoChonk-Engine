@@ -8922,7 +8922,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
-        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/4, R, long_ctx,
+        // Every lane runs >=2 rows (K>=1), so max single-lane rows is min(max_row_chk, R - 2*(B-1)) (up to 5 when k4=1).
+        const int trunk_max_rows = std::min(max_row_chk, std::max(2, R - 2 * (B - 1)));
+        emit_trunk_dev_kernels_flash_tp(B, trunk_max_rows, R, long_ctx,
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         launch_rdma_dist_global_max_f32(
