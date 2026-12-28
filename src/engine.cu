@@ -10466,12 +10466,17 @@ bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cuda
 
     while (static_cast<int>(sp.size()) < needed_pages) {
         while (kv_pool_.free_list.empty()) {
-            if (!evict_one_global_prefix()) {
-                return false;
-            }
+            if (!evict_one_global_prefix()) break;
         }
         uint32_t phys = kv_pool_.alloc_page();
-        if (phys == UINT32_MAX) return false;
+        if (phys == UINT32_MAX) {
+            // give back what this call took: the device table never learns of these pages
+            while (static_cast<int>(sp.size()) > old_pages) {
+                kv_pool_.dec_ref(sp.back());
+                sp.pop_back();
+            }
+            return false;
+        }
         sp.push_back(phys);
     }
     tp_sync_slot_table(slot_idx, old_pages, stream);
@@ -11994,6 +11999,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool mtp_synced   = false;
         bool restored_exact_prompt = false;
         bool close_think_next = false;
+        std::chrono::steady_clock::time_point no_pages_since{}; // since when prefill has had no KV pages
 
         // Per-session prefix & adaptive speculative decoding state
         std::vector<int> committed_tokens;
@@ -13459,7 +13465,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     cur_len = fb_len;
                     next_chunk_is_last = (cur_len > 0) && (pos + cur_len < prompt_len) &&
                                          ((prompt_len - (pos + cur_len)) <= std::min(chunk_sz, 2048));
+                    if (cur_len == 0) {
+                        // no chunk fits. Wait for others to free pages, but end this session when there are none,
+                        // or after 30 s (all of them may be waiting). -1: nothing below runs, the session may be gone
+                        cur_len = -1;
+                        const auto now = std::chrono::steady_clock::now();
+                        if (sess.no_pages_since == std::chrono::steady_clock::time_point{}) sess.no_pages_since = now;
+                        int others = 0;
+                        for (int s = 0; s < num_slots; ++s) if (s != pf_slot && active[s]) others++;
+                        if (others == 0 || now - sess.no_pages_since >= std::chrono::seconds(30)) {
+                            sess.stats.error = "no free KV pages";
+                            finish_session(pf_slot);
+                        }
+                    }
                 }
+                if (cur_len > 0) sess.no_pages_since = {};
             }
 
             const bool start_small_cursor =
@@ -13547,7 +13567,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, cur_len, next_chunk_is_last);
-            } else {
+            } else if (cur_len == 0) {
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, 0, false);
             }
         }
@@ -13560,6 +13580,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         for (int s = 0; s < num_slots; ++s) {
             if (active[s] && active[s]->prefill_done) {
                 if (slots_[s].cur_pos + 1 >= slots_[s].max_seq_len) {
+                    finish_session(s);
+                } else if (paged_kv_enabled_ && !ensure_slot_kv_pages(
+                               s, std::min(slots_[s].cur_pos + 2, slots_[s].max_seq_len), main_stream_)) {
+                    // every lane writes at cur_pos, drafting or not: without a page for it the session ends
+                    active[s]->stats.error = "no free KV pages";
                     finish_session(s);
                 } else {
                     dec_slots.push_back(s);

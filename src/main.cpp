@@ -531,6 +531,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         return async_writer.enqueue(conn, tmp, static_cast<size_t>(n), false);
                     };
                     creq.on_done = [&async_writer, conn, forced](const nc::GenerationStats& stats) {
+                        if (stats.error) {
+                            const std::string err = "{\"error\":\"" + std::string(stats.error) + "\"}\n";
+                            async_writer.enqueue(conn, err.data(), err.size(), true);
+                            return;
+                        }
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
@@ -557,6 +562,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         return send_all(cli, msg);
                     };
                     creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
+                        if (stats.error) {
+                            send_all(cli, "{\"error\":\"" + std::string(stats.error) + "\"}\n");
+                            close(cli);
+                            return;
+                        }
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")

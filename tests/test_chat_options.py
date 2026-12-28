@@ -421,6 +421,34 @@ class ChatOptionsTest(unittest.TestCase):
         st, d = call_cmp(("a", EOS), max_tokens=2)
         self.assertEqual((st, d["choices"][0]["finish_reason"]), (200, "stop"))
 
+    def test_text_completions_engine_error_is_an_http_error(self):
+        for tokens in ([], [100, 101]):  # refused at once, or ended in the middle of the answer
+            for stream in (False, True):
+                with self.subTest(tokens=tokens, stream=stream):
+                    engine, tokenizer = Mock(), Mock()
+                    engine.health.return_value = {"max_seq_len": 4096}
+                    engine.stream_tokens.return_value = [{"token": t} for t in tokens] + [{"error": "no free KV pages"}]
+                    tokenizer.bos_id, tokenizer.eos_id = 1, EOS
+                    tokenizer.encode_text.return_value = [42]
+                    tokenizer.decode_ids.return_value = "partial"
+                    body = json.dumps({"model": "test", "prompt": "hi", "stream": stream}).encode()
+                    sock = Mock()
+                    sock.makefile.return_value = io.BytesIO(
+                        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                        b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                    reply = io.BytesIO()
+                    sock.sendall.side_effect = reply.write
+                    handler = make_handler(engine, tokenizer, "test")
+                    with patch.dict(os.environ, {"API_KEY": "", "NC_API_KEY": ""}), \
+                            patch.object(handler, "log_message"):
+                        handler(sock, ("127.0.0.1", 1), None)
+                    sock.makefile.return_value = io.BytesIO(reply.getvalue())
+                    with HTTPResponse(sock) as response:
+                        response.begin()
+                        self.assertEqual(response.status, 500)
+                        self.assertEqual(json.loads(response.read())["error"],
+                                         {"message": "no free KV pages", "type": "server_error"})
+
 
 if __name__ == "__main__":
     unittest.main()
