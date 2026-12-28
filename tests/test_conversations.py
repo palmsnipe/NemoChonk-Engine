@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-from http_server import make_handler
+from http_server import _chat_events, make_handler
 from tekken_tokenizer import TekkenTokenizer
 
 
@@ -201,6 +201,49 @@ class ConversationsTest(unittest.TestCase):
                 self.assertIn('"reasoning_effort": "max"', self.prompt())
         self.post(self.ok, messages=[USER], reasoning_effort="low", chat_template_kwargs={"reasoning_effort": "max"})
         self.assertIn('"reasoning_effort": "low"', self.prompt())
+
+    def test_spurious_tool_marker_before_source(self):
+        source = "import threading\nimport time\n" + "print('é')\n" * 80
+        for tools in ([], [WEATHER]):
+            for end in ("", "</s>"):
+                out = self.ids("Here.\n[TOOL_CALLS]" + source + end)
+                finish = "stop" if end else "length"
+                body = dict(messages=[USER], tools=tools, reasoning_effort="none")
+                _, stream, _ = self.post(out, stream=True, **body)
+                self.assertEqual(self.streamed(stream), ("Here.\n" + source, "", {}, finish))
+                reply = json.loads(self.post(out, **body)[1])
+                self.assertEqual(reply["choices"][0]["message"]["content"], ("Here.\n" + source).strip())
+                self.assertEqual(reply["usage"]["completion_tokens"], len(out))
+
+    def test_tool_lookahead_releases_code_before_end(self):
+        marker = self.tok.special_id("[TOOL_CALLS]")
+        think = tuple(self.tok.special_id(k) for k in ("[THINK]", "[/THINK]"))
+        for prefix in ("import threading\n", "code_output\n", "x" * 1024):
+            ids = self.tok.encode_text(prefix)
+
+            def tokens(*args, **kwargs):
+                yield {"token": marker}
+                yield {"keepalive": True}
+                for token in ids:
+                    yield {"token": token, "_flush": True}
+                self.fail("held ordinary text waiting for the engine to finish")
+
+            engine = Mock(stream_tokens=tokens)
+            events = _chat_events(self.tok, engine, {"stop_ids": [self.tok.eos_id]}, think, 0)
+            with contextlib.closing(events):
+                self.assertEqual(next(events), {"keepalive": True})
+                self.assertEqual(next(events), {"token": ids[0], "_flush": True})
+
+    def test_short_invalid_header_and_legacy_json(self):
+        for stream in (False, True):
+            text = self.ids("[TOOL_CALLS]hello</s>")
+            _, payload, _ = self.post(text, messages=[USER], stream=stream)
+            content = self.streamed(payload)[0] if stream else json.loads(payload)["choices"][0]["message"]["content"]
+            self.assertEqual(content, "hello")
+            call = self.ids('[TOOL_CALLS][{"name":"get_weather","arguments":{"city":"Rome"}}]</s>')
+            _, payload, _ = self.post(call, messages=[USER], tools=[WEATHER], stream=stream)
+            finish = self.streamed(payload)[3] if stream else json.loads(payload)["choices"][0]["finish_reason"]
+            self.assertEqual(finish, "tool_calls")
 
     def test_tool_call_cut_off_by_max_tokens_reports_length(self):
         cut = self.ids('[THINK]x[/THINK][TOOL_CALLS]write[ARGS]{"path": "a.py", "body": "print(')

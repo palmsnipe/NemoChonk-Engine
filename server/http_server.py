@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterator
 
@@ -704,6 +705,58 @@ def _generate(
         events.close()
 
 
+def _chat_events(tokenizer: TekkenTokenizer, client: EngineClient, req: dict[str, Any],
+                 think_ids: tuple[int, int], budget: int, *, gone: Any = None,
+                 in_think: bool = False) -> Iterator[dict[str, Any]]:
+    """Confirm the first automatic tool header before diverting text into the call parser.
+
+    Flash sometimes emits [TOOL_CALLS] immediately before Python source. The
+    marker alone must not trap the rest of the answer waiting for [ARGS].
+    Keep the original token events (including flush hints) and engine usage.
+    """
+    start = tokenizer.special_id("[TOOL_CALLS]")
+    with closing(_generate(client, req, think_ids, budget, gone=gone, in_think=in_think)) as events:
+        if start in req["stop_ids"]:  # tool_choice none or a constrained header
+            yield from events
+            return
+        delimiters = (tokenizer.special_id("[ARGS]"), tokenizer.special_id("[CALL_ID]"))
+        pending = []
+        name = ""
+        for ev in events:
+            token = ev.get("token")
+            if ev.get("keepalive"):
+                yield ev
+                continue
+            if pending:
+                if token in delimiters:
+                    yield from pending
+                    yield ev
+                    yield from events
+                    return
+                if token not in (*think_ids, start, tokenizer.eos_id, None):
+                    name += tokenizer.decode_ids([token], skip_special=False)
+                    if name.lstrip().startswith(("[", "{")):  # legacy JSON call
+                        yield from pending
+                        yield ev
+                        yield from events
+                        return
+                    # Bound lookahead even for a long unbroken string. Function
+                    # names are at most 64 tokens in the constrained API.
+                    if len(pending) <= 64 and len(name.split()) <= 1 and "\n" not in name and "\r" not in name:
+                        pending.append(ev)
+                        continue
+                # Invalid header or end of generation. Drop only the marker.
+                yield from pending[1:]
+                pending = []
+                name = ""
+            if token == start and not in_think:
+                pending.append(ev)
+                continue
+            if token in think_ids:
+                in_think = token == think_ids[0]
+            yield ev
+
+
 def _num(body: dict[str, Any], key: str, default: float) -> float:
     """A sampling field, with an explicit null read as unset (OpenAI clients send `"temperature": null`)."""
     v = body.get(key)
@@ -1138,7 +1191,7 @@ def make_handler(
                     stream_closed = False
                     finished = False
                     saw_eos = False
-                    for ev in _generate(client, req, think_ids, budget, in_think=open_think):
+                    for ev in _chat_events(tokenizer, client, req, think_ids, budget, in_think=open_think):
                         if ev.get("keepalive"):
                             if sse_buf:
                                 if not _write_sse(sse_buf):
@@ -1313,7 +1366,7 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
                 saw_eos = False
-                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone, in_think=open_think):
+                for ev in _chat_events(tokenizer, client, req, think_ids, budget, gone=self._client_gone, in_think=open_think):
                     if "token" in ev:
                         tok = int(ev["token"])
                         if tok == no_call:
@@ -1681,7 +1734,7 @@ def make_handler(
                         return True
 
                     stream_closed = False
-                    for ev in _generate(client, req, think_ids, budget):
+                    for ev in _chat_events(tokenizer, client, req, think_ids, budget):
                         if ev.get("keepalive"):
                             if not _send_ev("ping", {"type": "ping"}):
                                 stream_closed = True
@@ -1832,7 +1885,7 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
                 saw_eos = False
-                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone):
+                for ev in _chat_events(tokenizer, client, req, think_ids, budget, gone=self._client_gone):
                     if "token" in ev:
                         tok = int(ev["token"])
                         if tok == no_call:

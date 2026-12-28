@@ -118,6 +118,19 @@ class AnthropicMessagesTest(unittest.TestCase):
         prompt_text = self.tok.decode_ids(self.engine.requests[0]["prompt_ids"])
         self.assertIn("Be concise.", prompt_text)
 
+    def test_stray_call_marker_keeps_source(self):
+        content = "import threading\nimport time"
+        out = self.ids("[TOOL_CALLS]" + content + "</s>")
+        for stream in (False, True):
+            status, _, raw = self.post(out, messages=[{"role": "user", "content": "code"}], stream=stream)
+            self.assertEqual(status, 200)
+            if stream:
+                text = "".join(event["delta"]["text"] for name, event in parse_sse(raw)
+                               if name == "content_block_delta")
+            else:
+                text = json.loads(raw)["content"][0]["text"]
+            self.assertEqual(text, content)
+
     def test_tools_tool_use_and_tool_result(self):
         tools = [{
             "name": "get_weather",
