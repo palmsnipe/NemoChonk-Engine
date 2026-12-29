@@ -1003,6 +1003,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     shard_spec_ = kv_split_ && env_bool("NC_SHARD_SPEC", false);
     if (kv_split_) std::printf("[shard] paired verify=%d\n", int(shard_spec_));
     shard_mirror_ = kv_split_ && env_bool("NC_SHARD_MIRROR", false);
+    shard_mirror_sp_ = shard_mirror_ && env_bool("NC_SHARD_MIRROR_SP", false);
     if (kv_split_) std::printf("[shard] temporary KV mirror=%d\n", int(shard_mirror_));
     shard_attn_ = kv_split_ && env_bool("NC_SHARD_ATTN", false);
     if (kv_split_) std::printf("[shard] attention=%d\n", int(shard_attn_));
@@ -1929,12 +1930,20 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
     const bool is_fitq2_tp2_dsa = (tp_.world() == 2) && (smqa.idx_wq_b.mode == WeightQuantMode::FITQ2);
     const bool use_dsa_sp =
-        !kv_split_ && env_v7_dsa_sp && tp_.active() && tp_.rdma_active() && (tp_.world() == 4 || is_fitq2_tp2_dsa) &&
+        (!kv_split_ || (mirror && shard_mirror_sp_)) &&
+        env_v7_dsa_sp && tp_.active() && tp_.rdma_active() && (tp_.world() == 4 || is_fitq2_tp2_dsa) &&
         (rdma_stream_ != nullptr) && (dsa_local_ready_ev_ != nullptr) && (dsa_ag_done_ev_ != nullptr) &&
         (T_long >= env_v7_dsa_sp_min_long) && (dsa_h == 4 || dsa_h == 8) && (s_dsa_persist != 0) &&
         (dsa_topk == 2048);
 
     if (use_dsa_sp) {
+        // The peer has a contiguous prefix, the owner retains its page table.
+        // The gather and both prefix copies precede the indexer's ready event.
+        static bool first_mirror_sp = true;
+        if (mirror && first_mirror_sp) {
+            std::printf("[shard] rank=%d split index rows=%d at %d\n", tp_.rank(), T_long, start_pos);
+            first_mirror_sp = false;
+        }
         // Round 7 Bet B: Sequence-Parallel DSA Indexer + Balanced 512-Row Packed uint16_t/int32_t AG!
         // 1. Write complete replicated FP8 indexer K cache across all T rows on all ranks (Landmine #7 guard).
         launch_dsa_indexer_cache_k_only(scratch_.idx_k_norm, idx_cache, T, start_pos, main_stream_, pt);
