@@ -46,7 +46,7 @@ Two independent opt-in switches address stream timing on the 12K profile. Both d
 * `NC_SHARD_TAIL=1` gives comparable long text prompts a short final round. The scheduler handles up to one page per request in that round. The starts cluster closer together, at the cost of later first content on the earliest stream. This leaves the mixed-decode, vision and single-request paths alone.
 * `NC_SHARD_PAIR_SINGLE=1` uses the paired attention kernel when a short verification or drafting graph has just one lane. Keep `NC_SHARD_SPEC=0` to retain the original multi-lane and checkpoint behavior. Both ranks choose the same path from the graph shape.
 
-To reproduce v0.3.0 on a configured cluster, first apply the guarded 4M exports above. Add these variables in the same shell before the dry run. Keep both watchdogs active for the actual start.
+To reproduce the v0.3.0 or v0.4.0 profiles on a configured cluster, first apply the guarded 4M exports above. Add these variables in the same shell before the dry run. Keep both watchdogs active for the actual start.
 
 ```bash
 # C: maximize measured cold prefill throughput
@@ -57,6 +57,8 @@ export NC_SHARD_TAIL=1 NC_SHARD_PAIR_SINGLE=1
 unset NC_STOCH_COPY_CONC_MIN_LEN NC_V7_MULTI_RHO_SCALE
 DRY_RUN=1 ./start-flash-fitq-tp2.sh
 ```
+
+For the [v0.4.0 two-Spark measurements](benchmarks/flash-tp2/pr60/direct/), use E2 with the defaults `NC_DECODE_DSA_WIDE=1` and `NC_DECODE_DSA_H8_CTAS_MULT=2`. The latter accepts values from 1 to 4. Set `NC_DECODE_DSA_WIDE=0` before launch for a scalar scoring control. This does not revert the separate rank selector or direct-answer changes. Rebuild with inference stopped and deploy the matching binary on both ranks. Update the HTTP server too.
 
 See the [timing and decode comparison](benchmarks/flash-tp2/v0.3.0/followup/) and [scheduler retest](benchmarks/flash-tp2/v0.3.0/concurrent/).
 

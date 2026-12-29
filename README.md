@@ -20,9 +20,29 @@ This [palmsnipe fork](https://github.com/palmsnipe/NemoChonk-Engine) extends [Mi
 
 **For long conversations**, the [guarded 4M configuration](KV-SHARDING.md) provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
 
+### Flash TP2 v0.4.0 · Faster cached decode and more reliable direct answers
+
+Four agents with 128K tokens of cached context each generated **112.03 tok/s combined** across five batches on two DGX Sparks. All four cold prompts returned the right retrieval codes. Cold prefill reached **2,698 tok/s** with a median 194.36 seconds to first content and 0.82 seconds between the first and last stream starts.
+
+| Cached prompt per stream | Streams | Sampled decode, aggregate | Batches |
+|---|---:|---:|---:|
+| 4K, same coding task | 1 | 59.14 tok/s | 12 |
+| 4K, eight different tasks | 1 | 52.52 tok/s | 8 |
+| 64K | 1 | 60.56 tok/s | 1 |
+| 128K | 1 | 57.31 tok/s | 1 |
+| 128K | 2 | 75.35 tok/s | 5 |
+| 128K | 4 | 112.03 tok/s | 5 |
+| 362K | 1 | 51.77 tok/s | 3 |
+
+We measured cached coding replies at temperature 0.7 with reasoning disabled and a 220-token output limit. The four-stream batches ranged from 108.60 to 116.93 tok/s. Output and speculative acceptance vary across runs. The [full benchmark report](benchmarks/flash-tp2/pr60/direct/) compares the new direct-answer template with the same optimized engine before the template change.
+
+**Reasoning off** now uses one extra prompt token. In 20 source-only checks, 20 replies started with code or a code fence, up from eight. The same checks passed again after the long workloads. This measures response format, not code quality. See [direct answers](#direct-answers-experimental) for limitations.
+
+Thanks to [rolliejg for upstream PR #60](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/60), which reuses FP8 key tiles across speculative rows. This fork also parallelizes exact rank selection. See the [original scorer comparison with v0.3.0](benchmarks/flash-tp2/pr60/), [selector tests](benchmarks/flash-tp2/pr60/parallel/) and [guarded configuration](KV-SHARDING.md#experimental-prefill-options).
+
 ### Flash TP2 v0.3.0 · Faster long prompts and closer stream starts
 
-With four cold 128K prompts, the new 12K prefill batch processed **2,709 input tokens/s**, up 13.3% from v0.2.0. An optional shorter final round brought the four streams’ first tokens within **0.90 seconds** of each other after restart. It trades some of the median latency gain for more evenly timed responses.
+With four cold 128K prompts, the 12K prefill batch processed **2,709 input tokens/s**, up 13.3% from v0.2.0. An optional shorter final round brought the four streams’ first tokens within **0.90 seconds** of each other after restart. It trades some of the median latency gain for more evenly timed responses.
 
 | Four simultaneous 128K prompts | Aggregate prefill | Median time to first token | First-to-last start gap |
 |---|---:|---:|---:|
