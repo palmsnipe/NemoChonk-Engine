@@ -445,6 +445,7 @@ private:
     KvPagePool kv_pool_;
     bool kv_split_ = false;
     bool shard_attn_ = false;
+    bool shard_mirror_ = false;
     bool shard_spec_ = false;
     void verify_attention(int layer, int rows, int qkv_dim, int q_dim,
                           const SmqaLaneBatch* batch, int lanes, int max_rows,

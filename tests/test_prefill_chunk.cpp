@@ -204,6 +204,16 @@ static void test_random_prompts() {
 }
 
 int main() {
+    constexpr size_t page = 256 * (528 + 132);
+    constexpr size_t bytes = 64u << 20;
+    assert(nc::mirror_fits(0, 8192, bytes, page));
+    assert(nc::mirror_fits(8192, 8192, bytes, page));
+    assert(nc::mirror_fits(8192, 8191, 64*page, page));
+    assert(!nc::mirror_fits(8192, 8193, 64*page, page));
+    assert(!nc::mirror_fits(8191, 8192, bytes, page));
+    assert(!nc::mirror_fits(0, 511, bytes, page));
+    assert(!nc::mirror_fits(8192, 512, bytes, page));
+    assert(!nc::mirror_fits(1 << 20, 8192, bytes, page));
     test_turn_position();
     test_shared_system_prompt();
     test_shared_document_in_user_turn();

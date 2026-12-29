@@ -58,6 +58,29 @@ int main(int argc,char** argv) {
             NC_CUDA_CHECK(cudaGetLastError());
         }
     }
+    // Gather slot 1 (pages 1,5,9,...) into a temporary layer view. Verify
+    // every byte, including the indexer's separate scale plane and tail.
+    constexpr int count = 383;
+    uint8_t* mirror;
+    NC_CUDA_CHECK(cudaMalloc(&mirror, count*(nc::KV_PAGE_BYTES+nc::INDEXER_PAGE_BYTES)));
+    uint8_t* idx = mirror + count*nc::KV_PAGE_BYTES;
+    for (int layer : {0, pool.num_layers-1}) {
+        const auto* kv_src = pool.kv_base + size_t(layer)*pages*nc::KV_PAGE_BYTES;
+        const auto* ix_src = pool.idx_base + size_t(layer)*pages*nc::INDEXER_PAGE_BYTES;
+        nc::gather_tp2_prefix(kv_src, ix_src, pool.slot_table_dev(1), mirror, idx, count, nullptr);
+        for (int k=0; k<2; ++k) {
+            const size_t bytes = k ? nc::INDEXER_PAGE_BYTES : nc::KV_PAGE_BYTES;
+            std::vector<unsigned> words(count*bytes/4);
+            NC_CUDA_CHECK(cudaMemcpy(words.data(), k ? idx : mirror, count*bytes, cudaMemcpyDeviceToHost));
+            for (size_t j=0; j<words.size(); ++j) {
+                const size_t stride = bytes/4;
+                const size_t i = (size_t(layer)*pages + 4*(j/stride) + 1)*stride + j%stride;
+                assert(words[j] == (unsigned(i)*2654435761u ^ unsigned(i>>32) ^ (0xc0ffeeu+k)));
+            }
+        }
+    }
+    NC_CUDA_CHECK(cudaFree(mirror));
+    std::printf("PASS rank=%d mirrored scattered prefix and scale planes\n",rank);
     NC_CUDA_CHECK(cudaMemcpy(&flag,bad,sizeof(flag),cudaMemcpyDeviceToHost));
     assert(flag==0);
     pool.inc_ref(0);

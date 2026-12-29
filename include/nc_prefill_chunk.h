@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <vector>
 
 // Prefill chunking and prefix-checkpoint placement for paged KV mode. Free of CUDA so it can be tested on the host.
@@ -8,6 +9,17 @@ namespace nc {
 
 constexpr int TEKKEN_INST_TOKEN_ID  = 3;   // Tekken v15 [INST]
 constexpr int PREFILL_PAGE_TOKENS   = 256; // Must equal KV_PAGE_TOKENS (checked in engine.cu)
+
+// Bound each temporary mirror by the existing peer-output buffer and by
+// traffic. Copy only whole committed pages, never padding or another slot.
+// Above 12 prior tokens per new row, history alone costs ~8 KiB/row.
+inline bool mirror_fits(int pos, int rows, size_t capacity_bytes, size_t bytes_per_page) {
+    if (pos < 0 || pos % PREFILL_PAGE_TOKENS || rows < 512 || bytes_per_page == 0)
+        return false;
+    const size_t end = size_t(pos) + rows;
+    return size_t(pos) <= 12ull * rows &&
+           (end + PREFILL_PAGE_TOKENS - 1) / PREFILL_PAGE_TOKENS <= capacity_bytes / bytes_per_page;
+}
 
 // Prompt position right after the last [INST], where prefill splits to publish an exact turn-boundary
 // checkpoint. Returns -1 if there is none, or if it adds less than one KV page over the cached prefix.

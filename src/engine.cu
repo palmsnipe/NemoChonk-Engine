@@ -1002,6 +1002,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     };
     shard_spec_ = kv_split_ && env_bool("NC_SHARD_SPEC", false);
     if (kv_split_) std::printf("[shard] paired verify=%d\n", int(shard_spec_));
+    shard_mirror_ = kv_split_ && env_bool("NC_SHARD_MIRROR", false);
+    if (kv_split_) std::printf("[shard] temporary KV mirror=%d\n", int(shard_mirror_));
     shard_attn_ = kv_split_ && env_bool("NC_SHARD_ATTN", false);
     if (kv_split_) std::printf("[shard] attention=%d\n", int(shard_attn_));
     const bool is_nano_tp1  = (rt.tp_world == 1 && weights_.cfg.is_nano());
@@ -1814,6 +1816,31 @@ void NemoChonkEngine::verify_attention(int layer, int rows, int qkv_dim, int q_d
     });
 }
 
+// Each block copies a 4 KiB stripe. The index scale plane travels with its
+// K page. Source offsets must be wide enough for the full physical pool.
+static __global__ void gather_tp2_prefix_kernel(
+        const uint4* kv, const uint4* idx, const uint32_t* table,
+        uint4* flat_kv, uint4* flat_idx) {
+    constexpr size_t K = KV_PAGE_BYTES / sizeof(uint4);
+    constexpr size_t I = INDEXER_PAGE_BYTES / sizeof(uint4);
+    const size_t row = blockIdx.y, src = table[row];
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < K) flat_kv[row*K + i] = kv[src*K + i];
+    else if (i < K+I) flat_idx[row*I + (i-K)] = idx[src*I + (i-K)];
+}
+
+void gather_tp2_prefix(const uint8_t* kv, const uint8_t* index, const uint32_t* table,
+                       uint8_t* dst_kv, uint8_t* dst_idx, int pages, cudaStream_t stream) {
+    if (!pages) return;
+    constexpr size_t bytes = KV_PAGE_BYTES + INDEXER_PAGE_BYTES;
+    static_assert(KV_PAGE_BYTES % 16 == 0 && INDEXER_PAGE_BYTES % 16 == 0);
+    const dim3 grid((bytes + 4095) / 4096, pages);
+    gather_tp2_prefix_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(kv), reinterpret_cast<const uint4*>(index), table,
+        reinterpret_cast<uint4*>(dst_kv), reinterpret_cast<uint4*>(dst_idx));
+    NC_CUDA_CHECK(cudaGetLastError());
+}
+
 void NemoChonkEngine::run_sparse_mqa_layer(
     const SparseMqaLayerWeights& smqa,
     int layer,
@@ -1844,7 +1871,38 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     const int t_short = std::max(0, std::min(T, dsa_topk - start_pos));
     const int T_long  = T - t_short;
 
-    if (!shard_attn_ || owns_kv(layer)) {
+    // Single-chunk prefill only. Both ranks compute identical K/V for new
+    // rows. The owner persists them in paged KV. Its peer discards the flat
+    // view before the next layer. Packed and decode paths keep their ABI.
+    const bool mirror = shard_mirror_ && layer < cfg.n_smqa_layers() &&
+        smqa.idx_wq_b.mode == WeightQuantMode::FITQ2 &&
+        mirror_fits(start_pos, T, size_t(weights_.rt.max_batch_tokens) * q_local * 2,
+                    KV_PAGE_BYTES + INDEXER_PAGE_BYTES);
+    if (mirror) {
+        static bool first_mirror = true;
+        if (first_mirror && start_pos) {
+            std::printf("[shard] rank=%d mirror prefix=%d rows=%d\n", tp_.rank(), start_pos, T);
+            first_mirror = false;
+        }
+        const int prefix_pages = start_pos / KV_PAGE_TOKENS;
+        const int total_pages = (start_pos + T + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+        auto* flat = reinterpret_cast<uint8_t*>(peer_attention_);
+        auto* index = flat + total_pages * KV_PAGE_BYTES;
+        if (prefix_pages) {
+            const int owner = layer & 1;
+            if (owns_kv(layer))
+                gather_tp2_prefix(kv_cache, idx_cache, pt, flat, index, prefix_pages, main_stream_);
+            launch_rdma_tp2_copy(tp_.rdma_dev(), flat, prefix_pages * KV_PAGE_BYTES, owner, main_stream_);
+            launch_rdma_tp2_copy(tp_.rdma_dev(), index, prefix_pages * INDEXER_PAGE_BYTES, owner, main_stream_);
+        }
+        if (!owns_kv(layer)) {
+            kv_cache = flat;
+            idx_cache = index;
+            pt = nullptr;  // logical row number equals physical row number
+        }
+    }
+    const bool compute_here = mirror || owns_kv(layer);
+    if (!shard_attn_ || compute_here) {
         if (!precomputed_qkv) {
             launch_linear(lt_handle_, normed_in, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, main_stream_);
@@ -2003,11 +2061,11 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                 T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
         }
     } else {
-        if (owns_kv(layer) && t_short > 0) {
+        if (compute_here && t_short > 0) {
             launch_dsa_indexer_cache_k_only(scratch_.idx_k_norm, idx_cache, t_short, start_pos, main_stream_, pt);
         }
 
-        if (owns_kv(layer) && T_long > 0) {
+        if (compute_here && T_long > 0) {
             const __nv_bfloat16* normed_long = normed_in + static_cast<size_t>(t_short) * cfg.dim;
             launch_layernorm(normed_long, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
                              scratch_.idx_q_norm, T_long, cfg.dim, cfg.dsa_norm_eps, main_stream_);
@@ -2050,17 +2108,19 @@ void NemoChonkEngine::run_sparse_mqa_layer(
             run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
-        if (owns_kv(layer)) {
+        if (compute_here) {
             launch_sparse_mqa_write_fp8_kv_strided(
                 scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
         }
 
         // 3. Online-softmax FP8 Sparse MQA attention (local Q heads, 1 KV head, head_dim=256, NoPE)
-        shared_attention(layer, T, qkv_local, q_local, [&](auto* query, auto* result) {
+        auto attend = [&](auto* query, auto* result) {
             launch_sparse_mqa_fp8_attn(
                 query, kv_cache, scratch_.idx_topk, result,
                 T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
-        });
+        };
+        if (mirror) attend(scratch_.smqa_qkv, scratch_.smqa_attn_out);
+        else shared_attention(layer, T, qkv_local, q_local, attend);
     }
 
     // 4. Column-sharded output projection wo + TP AllReduce
