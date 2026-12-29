@@ -494,7 +494,14 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.gdp_norm_out   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_out_d * 2));
 
     auto al1m = [](size_t x) -> size_t { return (x + (1ULL << 20) - 1) & ~((1ULL << 20) - 1); };
-    if (kv_split_) peer_attention_ = static_cast<__nv_bfloat16*>(alloc(size_t(B)*smqa_q_d*2));
+    // Same lifetime rule as the existing moe_inter alias below. Large
+    // attention and grouped MoE run in disjoint windows. Small overlap
+    // (decode/verify) needs a private prefix for up to 32 expert rows.
+    const char* compact_env = std::getenv("NC_SHARD_COMPACT");
+    const bool compact = kv_split_ && fitq2_tp2_alias && fitq2_tp4_og10 &&
+                         compact_env && std::atoi(compact_env) == 1;
+    const size_t peer_bytes = size_t(B) * smqa_q_d * sizeof(__nv_bfloat16);
+    if (kv_split_ && !compact) peer_attention_ = static_cast<__nv_bfloat16*>(alloc(peer_bytes));
     const int idx_q_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : B;
     if (fitq2_tp2_alias) {
         // Disjoint alias inside gdp_qkv_gate (GDP and SMQA never overlap in prefill win3_pipe or decode loop;
@@ -529,7 +536,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     }
     scratch_.idx_weights    = static_cast<float*>(alloc(static_cast<size_t>(B) * dsa_h * sizeof(float)));
     scratch_.max_score_rows = 32;
-    scratch_.idx_scores     = static_cast<float*>(alloc(static_cast<size_t>(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float)));
+    const size_t score_bytes = size_t(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float);
+    if (!compact) scratch_.idx_scores = static_cast<float*>(alloc(score_bytes));
 
     const int router_rows   = fitq2_tp4_seq ? fitq2_own_cap : B;
     scratch_.moe_router_logits = static_cast<float*>(alloc(static_cast<size_t>(router_rows) * cfg.moe_num_experts * sizeof(float)));
@@ -596,7 +604,21 @@ void NemoChonkEngine::allocate_scratchpads() {
         ? std::max<size_t>(static_cast<size_t>(B) * cfg.moe_top_k * og10_slot_bytes,
                            32ULL * cfg.moe_top_k * moe_L * 2)
         : (static_cast<size_t>(B) * cfg.moe_top_k * moe_L * 2);
-    scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
+    if (compact) {
+        // One full, aligned BF16 grouped output region for small overlapping
+        // batches. Score and peer buffers never overlap one another.
+        const size_t peer_at = al1m(size_t(32) * cfg.moe_top_k * moe_L * sizeof(__nv_bfloat16));
+        const size_t scores_at = peer_at + al1m(peer_bytes);
+        const size_t pool = std::max(moe_og_bytes, scores_at + score_bytes);
+        auto* region = static_cast<uint8_t*>(alloc(pool));
+        scratch_.moe_o_grouped = reinterpret_cast<__nv_bfloat16*>(region);
+        peer_attention_ = reinterpret_cast<__nv_bfloat16*>(region + peer_at);
+        scratch_.idx_scores = reinterpret_cast<float*>(region + scores_at);
+        std::printf("[shard] compact scratch saved %.2f MiB at B=%d\n",
+                    (moe_og_bytes + peer_bytes + score_bytes - pool) / 1048576.0, B);
+    } else {
+        scratch_.moe_o_grouped = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
+    }
     scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
     scratch_.moe_gather_wt     = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
     scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 512) : B);
