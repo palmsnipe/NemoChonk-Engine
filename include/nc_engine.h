@@ -404,11 +404,12 @@ private:
         const DraftLaneDesc h_draft_descs[5],
         const ParallelVerifyRowDesc h_pv_rows[6],
         const ParallelVerifyLaneDesc* h_pv_lane0);
-    // Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) Zero-Sync 4-Rank CUDA 13 Conditional Super-Graph
-    //   MTP(d=0) -> SWITCH(d=1, m1=0..B) -> SWITCH(d=2, m2=0..B) -> SWITCH/SPLIT(TRUNK+VERIFY, R=2B..4B)
+    // Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) 4-Rank CUDA 13 Conditional Super-Graph
+    //   Compact GPU-only MTP waves (m_gpu) -> SWITCH(d=1/2) -> TRUNK+VERIFY (R=r_min..r_max_branch);
+    //   copy lanes are fixed total-K Dirac rows in the same trunk graph with pre-uploaded windows.
     bool run_fused_multi_spec_flash_graph(
         int B, const int32_t slot_ids[8], const int32_t pos_before[8], const int32_t init_toks[8],
-        bool long_ctx, bool use_draft, int max_local_k,
+        const int32_t* h_win_all, bool long_ctx, bool use_draft, int max_local_k,
         const FusedMultiSpecCfg& multi_cfg);
     void emit_mtp_dev_kernels(int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
                               const DsaSharedPlan* d_dsa_plan = nullptr);
@@ -564,7 +565,8 @@ private:
     std::unordered_map<uint64_t, cudaGraphExec_t> ext_trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> mtp_draft_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> fused_spec_graphs_;
-    std::unordered_map<uint64_t, std::vector<cudaGraphExec_t>> fused_spec_trunk_graphs_;
+    // Split-trunk static TRUNK+VERIFY graphs shared across roots, keyed by (B, R, long_ctx).
+    std::unordered_map<uint64_t, cudaGraphExec_t> fused_spec_trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> mtp_cache_only_graphs_;
 
     // Reusable device scratchpads (allocated once at init, zero dynamic malloc during inference!)
@@ -641,9 +643,9 @@ private:
         __nv_bfloat16* mtp_hidden    = nullptr; // [max_batch, 3072]
         __nv_bfloat16* mtp_prev_h    = nullptr; // [max_logits_rows, 3072] (batched multi-stream MTP input)
         __nv_bfloat16* prev_chunk_h  = nullptr; // [3072] (cross-chunk MTP boundary hidden)
-        float* logits_f32            = nullptr; // [max(16, max_slots*4), 262144]
-        float* logits_local_f32      = nullptr; // [max(16, max_slots*4), 262144 / tp] for sharded LM head
-        float* mtp_draft_probs       = nullptr; // [max_slots*3, 262144] (exact multi-stream stochastic verify!)
+        float* logits_f32            = nullptr; // [max_logits_rows, vocab_size]
+        float* logits_local_f32      = nullptr; // [max_logits_rows, vocab_size / tp] for sharded LM head
+        float* mtp_draft_probs       = nullptr; // [max_draft_prob_rows=4, 262144] (B=1 synchronous path only; B>=2 uses DraftRowStats/arena)
         float* pca_h_proj            = nullptr; // [128]
         float* pca_approx            = nullptr; // [262144]
         int32_t* pca_short_ids       = nullptr; // [4096]
@@ -651,21 +653,21 @@ private:
         int32_t* d_sampled_tok       = nullptr; // [max_logits_rows]
         int32_t* d_spec_accepted     = nullptr; // [max_logits_rows]
         float* d_sampled_prob        = nullptr; // [max_logits_rows]
-        int32_t* d_verify_window     = nullptr; // [max_logits_rows] (GPU-resident multi-draft window!)
-        int32_t* d_idx_map           = nullptr; // [4 * max_logits_rows] (3 draft gather maps + 1 pack map)
-        int32_t* h_pin_win           = nullptr; // pinned [max_logits_rows]
-        int32_t* h_pin_map           = nullptr; // pinned [4 * max_logits_rows]
-        int32_t* h_pin_toks          = nullptr; // pinned [max_logits_rows]
-        int32_t* h_pin_acc           = nullptr; // pinned [max_logits_rows]
-        static constexpr int WIN_STRIDE        = 8;  // root + up to 7 draft slots per lane (supports K=5 MTP & K_copy<=6!)
-        static constexpr int PROP_STRIDE       = 4;  // up to 4 GPU MTP proposal slots per lane (multi-lane invariant!)
-        static constexpr int PACK_MAP_SLOT     = 4;  // idx_map slot for pack_verify_tokens ([0..3]=MTP d=0..3)
-        static constexpr int MTP_D4_MAP_SLOT   = 5;  // Round 13 B=1 K=5: dedicated d=4 gather map slot (zero collision!)
-        static constexpr int SMQA_TRUNK_SLOT   = 4;  // d_smqa_lane_batch[4]=Trunk, [5]=MTP catchup, [6]=B=1 MTP d=4
+        int32_t* d_verify_window     = nullptr; // [max_win_slots] (GPU-resident multi-draft window, stride WIN_STRIDE)
+        int32_t* d_idx_map           = nullptr; // [6 * max_win_slots] (maps: d=0..3, pack slot4, B1 d4 slot5)
+        int32_t* h_pin_win           = nullptr; // pinned [max_win_slots]
+        int32_t* h_pin_map           = nullptr; // pinned [6 * max_win_slots] (MTP d=0..3, pack slot4, B1 d4 slot5)
+        int32_t* h_pin_toks          = nullptr; // pinned [max_win_slots]
+        int32_t* h_pin_acc           = nullptr; // pinned [max_win_slots]
+        static constexpr int WIN_STRIDE        = DRAFT_WIN_STRIDE;     // root + up to K=6 drafts + terminal row (8 tokens)
+        static constexpr int PROP_STRIDE       = DRAFT_PROP_STRIDE;    // 6 proposal slots per lane (K<=6)
+        static constexpr int PACK_MAP_SLOT     = 4;  // idx_map slot for pack_verify_tokens (slots 0..3=MTP d0..3, 5=B1 d4)
+        static constexpr int MTP_D4_MAP_SLOT   = 5;  // dedicated d=4 gather map slot (zero collision; no GPU d5 wave)
+        static constexpr int SMQA_TRUNK_SLOT   = 4;  // d_smqa_lane_batch[4]=Trunk, [5]=MTP catchup, [6]=B1 MTP d=4
         static constexpr int SMQA_CATCHUP_SLOT = 5;
         static constexpr int SMQA_MTP_D4_SLOT  = 6;
-        int max_logits_rows          = 32; // max verify rows (<= 32)
-        int max_win_slots            = 64; // max_slots * WIN_STRIDE (verify_window & idx_map stride)
+        int max_logits_rows          = 32; // max verify rows (<= 32; TP2 FITQ2 8H decode row cap 64)
+        int max_win_slots            = 64; // max(32, max_slots * WIN_STRIDE); 48 at MAX_SLOTS=6
 
         // P0.1 & P0.2: Sparse Draft Arena + Parallel Block Verify Scratch
         SparseDraftArena draft_arena;
@@ -680,16 +682,16 @@ private:
         float*             dist_single_lgt    = nullptr; // [max_logits_rows]
         float*             dist_target_lgt    = nullptr; // [max_props * SPARSE_DRAFT_MAX_K]
         int                dist_max_pairs_cap = 0;
-        DraftLaneDesc* d_draft_descs          = nullptr; // [max_slots]
-        DraftLaneDesc* h_pin_draft_descs      = nullptr; // pinned [max_slots]
+        DraftLaneDesc* d_draft_descs          = nullptr; // [max_props] (6*max_slots capacity; d-wave stride max_slots)
+        DraftLaneDesc* h_pin_draft_descs      = nullptr; // pinned [max_props]
         ParallelVerifyRowDesc* d_pv_rows      = nullptr; // [max_logits_rows]
         ParallelVerifyRowDesc* h_pin_pv_rows  = nullptr; // pinned [max_logits_rows]
         ParallelVerifyLaneDesc* d_pv_lanes    = nullptr; // [max_slots]
         ParallelVerifyLaneDesc* h_pin_pv_lanes= nullptr; // pinned [max_slots]
         int32_t* d_pv_accepted                = nullptr; // [max_slots]
         int32_t* d_pv_next_tok                = nullptr; // [max_slots]
-        float*   d_pv_sw                      = nullptr; // [max_slots * 3] Round 3 zero-sync s_w[1..3]
-        DraftRowStats* d_draft_stats          = nullptr; // [max_slots * 3] Round 3 DraftRowStats
+        float*   d_pv_sw                      = nullptr; // [max_props] exact per-lane s_w[0..5] keyed by logical b*6+d
+        DraftRowStats* d_draft_stats          = nullptr; // [max_props] per-proposal stats keyed by logical prop_slot
         FusedSpecCondCfg*    d_cond_cfg       = nullptr; // [1] Round 6 GPU conditional super-graph config
         int32_t*             d_chosen_k       = nullptr; // [MAX_LANES] Round 6/7 GPU-chosen K per lane
         FusedSpecCondCfg*    h_pin_cond_cfg   = nullptr; // pinned [1]
@@ -700,17 +702,17 @@ private:
         PvOracleStats* d_pv_oracle            = nullptr; // [max_slots] Round 4 Step 0 oracle telemetry
         int32_t* d_moe_uniq_sum               = nullptr; // [1] Round 4 Step 0 GPU unique-expert counter
         GdpRingLaneBatch* d_gdp_lane_batch    = nullptr; // [1] Round 4 P-B device-resident GDP batch desc
-        SmqaLaneBatch*    d_smqa_lane_batch   = nullptr; // [4] Round 4 P-B device-resident SMQA batch desc
-        DsaSharedPlan*    d_dsa_shared_plan   = nullptr; // [4] Round 10 P1-C shared-prefix DSA plan
+        SmqaLaneBatch*    d_smqa_lane_batch   = nullptr; // [7] MTP d0..3, trunk, catchup, B1 d4
+        DsaSharedPlan*    d_dsa_shared_plan   = nullptr; // [5] Round 10 P1-C shared-prefix DSA plan
         int32_t* h_pin_pv_accepted            = nullptr; // pinned [max_slots]
         int32_t* h_pin_pv_next_tok            = nullptr; // pinned [max_slots]
-        float*   h_pin_pv_sw                  = nullptr; // pinned [max_slots * 3]
-        DraftRowStats* h_pin_draft_stats      = nullptr; // pinned [max_slots * 3]
+        float*   h_pin_pv_sw                  = nullptr; // pinned [max_props]
+        DraftRowStats* h_pin_draft_stats      = nullptr; // pinned [max_props]
         PvOracleStats* h_pin_pv_oracle        = nullptr; // pinned [max_slots]
         int32_t* h_pin_moe_uniq_sum           = nullptr; // pinned [1]
         GdpRingLaneBatch* h_pin_gdp_lane_batch = nullptr; // pinned [1]
-        SmqaLaneBatch*    h_pin_smqa_lane_batch= nullptr; // pinned [4]
-        DsaSharedPlan*    h_pin_dsa_shared_plan= nullptr; // pinned [4] Round 10 P1-C
+        SmqaLaneBatch*    h_pin_smqa_lane_batch= nullptr; // pinned [7]
+        DsaSharedPlan*    h_pin_dsa_shared_plan= nullptr; // pinned [5] Round 10 P1-C
 
         int max_score_rows           = 16;
         // Round 9 W1B: Zero admission cudaMalloc + Resumable PrefillCursor (36 MiB) + Persistent Vision Embed Slab

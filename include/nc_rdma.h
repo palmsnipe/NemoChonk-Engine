@@ -737,7 +737,7 @@ void launch_rdma_dist_verify_gather(
     const RdmaSparsePair* local_pairs,        // [<= max_pairs] (id = (prop_slot << 12) | m, val = logit)
     const int32_t* local_pair_cnt,            // [1]
     const int32_t* single_owner_per_row,      // [R] (owning rank for draft token xi)
-    int R, int tile_stride, int sparse_max_k,
+    int R, int tile_stride, int sparse_max_k, int max_p,
     double* out_tile_z_in,                    // [R * tile_stride] (Rank 0; nullable on workers)
     double* out_tile_z_out,                   // [R * tile_stride]
     double* out_tile_best_key,                // [R * tile_stride]

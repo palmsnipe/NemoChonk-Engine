@@ -660,16 +660,16 @@ struct GdpRingLaneBatch {
     float decay_lower_bound = -1e9f;
     int row0[MAX_LANES];
     int rows[MAX_LANES];
-    int committed_buf[MAX_LANES];      // 0..4 (for conv_ring)
+    int committed_buf[MAX_LANES];      // 0..7 (for conv_ring)
     int write_ring[MAX_LANES];         // 1 = speculative (anchor after t=0 + B1 replay t=1..T-1); 0 = in-place
-    int pending_tau[MAX_LANES];        // 0..3 accepted spec rows pending replay from read_bank before t=0
+    int pending_tau[MAX_LANES];        // 0..6 accepted spec rows pending replay from read_bank before t=0
     int read_bank[MAX_LANES];          // 0 or 1 (write_bank = read_bank ^ 1)
-    __nv_bfloat16* conv_ring[MAX_LANES];  // [5, n_gdp_layers, conv_layer_elems]
+    __nv_bfloat16* conv_ring[MAX_LANES];  // [8, n_gdp_layers, conv_layer_elems]
     float*         ssm_anchor[MAX_LANES]; // [n_gdp_layers, ssm_layer_elems]
-    float*         ssm_replay[MAX_LANES]; // [2, 3, n_gdp_layers, ssm_replay_layer_floats]
+    float*         ssm_replay[MAX_LANES]; // [2, 6, n_gdp_layers, ssm_replay_layer_floats] (GDP_SPEC_MAX=6)
 };
 
-// Flush pending_tau (1..3) B1 replay records across all GDP layers into canonical ssm_anchor!
+// Flush pending_tau (1..6) B1 replay records across all GDP layers into canonical ssm_anchor!
 void launch_gdp_flush_pending_ssm(
     float* ssm_anchor,
     const float* ssm_replay,
@@ -1162,14 +1162,14 @@ void launch_spec_verify_token_dev(
 
 // Zero-sync GPU helpers for multi-step MTP drafting & ragged verify packing (< 1 us!)
 void launch_gather_draft_tokens(
-    const int32_t* d_verify_window, // [max_slots * 4]
+    const int32_t* d_verify_window, // [max_win_slots]
     const int32_t* d_slot_offsets,  // [B_d]: index into d_verify_window
     int32_t* d_tokens_out,          // [B_d]
     int B_d,
     cudaStream_t stream);
 
 void launch_pack_verify_tokens(
-    const int32_t* d_verify_window, // [max_slots * 4]
+    const int32_t* d_verify_window, // [max_win_slots]
     const int32_t* d_pack_map,      // [total_rows]: index into d_verify_window
     int32_t* d_tokens_out,          // [total_rows]
     int total_rows,
@@ -1191,7 +1191,7 @@ void launch_sample_token(
 
 // ============================================================================
 // 7. P0.1 & P0.2: Sparse Draft Arena + Fused Multi-Lane PCA-64 Shortlist
-//    + 3-Kernel Parallel Sampler & Exact k=1..3 Block Verification
+//    + 3-Kernel Parallel Sampler & Exact k=1..6 Block Verification
 // ============================================================================
 static constexpr int SPARSE_DRAFT_MAX_K     = 4096;
 static constexpr int SPARSE_BITSET_U32      = (262144 + 31) / 32; // 8192 uint32 = 32 KiB
@@ -1201,7 +1201,7 @@ struct SparseDraftArena {
     int32_t* ids       = nullptr; // [max_proposals * SPARSE_DRAFT_MAX_K]
     double*  probs     = nullptr; // [max_proposals * SPARSE_DRAFT_MAX_K] (FP64 exact!)
     int32_t* counts    = nullptr; // [max_proposals]
-    double*  sampled_q = nullptr; // [max_proposals] q(x_d) for O(1) lookup in K3
+    double*  sampled_q = nullptr; // [max_proposals] q(x_d) for O(1) proposal lookup
     uint32_t* bitsets  = nullptr; // [max_proposals * SPARSE_BITSET_U32]
     int max_proposals  = 0;
 };
@@ -1247,7 +1247,7 @@ struct DraftLaneDesc {
     int32_t  prop_slot;      // proposal slot in SparseDraftArena (if stochastic)
     int32_t  out_win_idx;    // index in d_verify_window to write sampled draft token
     int32_t  logical_lane;   // lane index for Philox counter
-    int32_t  draft_depth;    // 0..2 for Philox counter
+    int32_t  draft_depth;    // 0..5 for Philox counter
     float    temperature;
     float    min_p;
     int32_t  greedy;
@@ -1301,8 +1301,8 @@ struct PvOracleStats {
     float g_cond_s;    // realized (1 - w_1(a)) * [p_0(s(a)) - q_0(s(a))]_+ / D_0
 };
 
-// P0.1: 3-Kernel Static-Topology Parallel Sampler & Exact k=1..3 Block Verifier!
-// Outputs per-lane `out_accepted[b]` (tau in 0..k), `out_next_tok[b]`, and optional Rao-Blackwellized `out_sw[b*3 + 0..2]`.
+// P0.1: 3-Kernel Static-Topology Parallel Sampler & Exact k=1..6 Block Verifier!
+// Outputs per-lane `out_accepted[b]` (tau in 0..k), `out_next_tok[b]`, and optional Rao-Blackwellized `out_sw[b*sw_stride + 0..sw_stride-1]`.
 void launch_parallel_block_verify(
     const float* logits_f32,                  // [R, vocab_size]
     int R, int B, int vocab_size,

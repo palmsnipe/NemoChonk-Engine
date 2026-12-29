@@ -3280,7 +3280,7 @@ void launch_gdp_commit_snapshot(
 
 namespace {
 
-// P1.1: Batched Multi-Lane GDP Conv1d+SiLU with Zero-Copy 5-Slot Ring Rotation
+// P1.1: Batched Multi-Lane GDP Conv1d+SiLU with Zero-Copy 8-Slot Ring Rotation (K<=6/T<=7)
 __device__ __forceinline__ void gdp_causal_conv1d_silu_lanes_impl(
     const __nv_bfloat16* __restrict__ qkv_in,
     int in_row_stride,
@@ -3363,9 +3363,9 @@ __global__ void gdp_causal_conv1d_silu_lanes_dev_kernel(
 //   - Row t=0 is ALWAYS committed (proven invariant): anchor-write FP32 ssm_anchor ONCE after t=0!
 //   - Speculative rows t=1..T-1 write compact B1 records (g_exp[24], k_norm[24,3,128], d_v[24,3,64]
 //     = 55,392 B/L) into ping-pong bank (rb ^ 1) with single-writer ownership (0 redundant writes)!
-//   - Next step replays ONLY pending_tau = committed_count - 1 (0..3, E=0.836 at C=4!) via exact
-//     zero-reduction FP32 rank-one FMA (0 bit diffs vs full 5-slot ring, saves 173-262 MiB/step
-//     and 343.4 MiB VRAM across 4 slots)!
+//   - Next step replays ONLY pending_tau = committed_count - 1 (0..6, K<=6 production) via exact
+//     zero-reduction FP32 rank-one FMA (0 bit diffs vs full 8-slot ring; avoids copying the full
+//     conv/SSM state per step)!
 __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ decay_beta,
@@ -3426,7 +3426,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     float4 st0 = *s_ptr0;
     float4 st1 = *s_ptr1;
 
-    // Step A: Deferred exact zero-reduction FP32 rank-one replay of pending_tau (0..5) accepted spec rows!
+    // Step A: Deferred exact zero-reduction FP32 rank-one replay of pending_tau (0..6) accepted spec rows!
     if (p_tau > 0 && replay != nullptr) {
         const float* rbank = replay + static_cast<size_t>(rb) * replay_bank;
         for (int p = 0; p < p_tau; ++p) {
@@ -3552,7 +3552,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     }
 }
 
-// All-32-layer canonical SSM flush kernel: folds pending_tau (1..3) B1 records into ssm_anchor
+// All-layer canonical SSM flush kernel: folds pending_tau (1..6) B1 records into ssm_anchor
 // strictly before save_checkpoint() or any non-lanes forward_trunk() transition!
 __global__ void gdp_flush_pending_ssm_kernel(
     float* __restrict__ ssm_anchor,

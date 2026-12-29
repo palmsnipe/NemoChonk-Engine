@@ -2336,7 +2336,7 @@ __global__ void pv_k2_norm_race_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// P0.1 Kernel 3: Exact k=1..3 Block Verification + Sparse Inside Residual Race
+// P0.1 Kernel 3: Exact k=1..6 Block Verification + Sparse Inside Residual Race
 //   grid(B), block(256)
 //   Outputs exact `out_accepted[b]` (tau in 0..k) and `out_next_tok[b]`!
 // ----------------------------------------------------------------------------
@@ -3374,7 +3374,7 @@ __global__ void pca_dist_pack_pairs_kernel(
     RdmaSparsePair* dst  = out_pairs    + static_cast<int64_t>(b) * K_local;
 
     const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
-    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
+    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * DRAFT_PROP_STRIDE + d.draft_depth);
 
     if (is_stoch) {
         // Round 14 Exact Deterministic Local min_p Pre-Filter: since local_max <= global_max ALWAYS,
@@ -3487,7 +3487,7 @@ __global__ void dist_pca_draft_finalize_kernel(
     DraftLaneDesc d = descs[b];
 
     const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
-    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
+    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * DRAFT_PROP_STRIDE + d.draft_depth);
 
     int32_t raw_cnt = arena_counts[eff_slot];
     if (raw_cnt > SPARSE_DRAFT_MAX_K) raw_cnt = SPARSE_DRAFT_MAX_K;

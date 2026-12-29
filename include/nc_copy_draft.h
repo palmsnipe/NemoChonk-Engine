@@ -2,7 +2,10 @@
 
 namespace nc {
 
-// A lane may verify this many copied drafts in one pass. MTP drafts stay at 3.
+// Legacy helper header (production copy path is try_copy_draft_hierarchical in engine.cu).
+// Production copy/hybrid total K is capped at DRAFT_MAX_K=6 (GDP ring8/replay6 exact fit).
+// LONG_COPY_MAX=7 is retained only for this helper/tests: K=7 needs GDP_SPEC_MAX>=7 plus
+// descriptor/verify/window extension; ring8 is sufficient for K=7/T=8, ring9 only for K=8/T=9.
 constexpr int LONG_COPY_MAX   = 7;
 constexpr int LONG_COPY_MATCH = 12; // the longest suffix match the drafter reports
 constexpr int WIN_STRIDE      = LONG_COPY_MAX + 1; // tokens per lane in the verify window

@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "nc_config.h"
+#include "nc_fused_multi.h"
 
 #define NC_CUDA_CHECK(call)                                                      \
     do {                                                                         \
@@ -324,6 +325,7 @@ struct KvPagePool {
     void dec_ref(uint32_t phys);
     void release_slot(int slot);
     void sync_slot_table(int slot, int from_page, cudaStream_t stream);
+    // Checks refcount/free-list/page-bound/duplicate-slot invariants; device table sync is checked by callers.
     bool verify_invariants() const;
 };
 
@@ -337,6 +339,12 @@ struct SequenceState {
     static constexpr int CONV_HIST = 3;                  // kernel_size - 1
     static constexpr int GDP_RING_SLOTS = 8;             // 8-slot conv ring (zero-copy rollback up to K=6!)
     static constexpr int GDP_SPEC_MAX   = 6;             // max speculative rows t=1..6 per step
+    static_assert(GDP_RING_SLOTS == MVP_GDP_RING_SLOTS && GDP_SPEC_MAX == MVP_GDP_SPEC_MAX,
+                  "GDP ring/replay constants must match fused multi-lane contract");
+    static_assert(DRAFT_MAX_K <= GDP_SPEC_MAX && GDP_RING_SLOTS >= DRAFT_MAX_K + 1,
+                  "K=6 production requires ring8/replay6");
+    static_assert(DRAFT_MAX_K == 6 && DRAFT_PROP_STRIDE == 6 && TRUNK_MAX_ROWS == 7 && DRAFT_WIN_STRIDE == 8,
+                  "draft/verify layout contract");
     static constexpr size_t CONV_LAYER_ELEMS = static_cast<size_t>(CONV_DIM) * CONV_HIST;
     static constexpr size_t SSM_LAYER_ELEMS  = 24ULL * 64ULL * 128ULL;
     static constexpr size_t SSM_REPLAY_LAYER_FLOATS = 24ULL + 24ULL * 3ULL * 128ULL + 24ULL * 3ULL * 64ULL;
@@ -357,11 +365,11 @@ struct SequenceState {
         return static_cast<size_t>(GDP_SPEC_MAX) * static_cast<size_t>(n_gdp_layers) * ssm_replay_layer_floats();
     }
 
-    __nv_bfloat16* gdp_conv_ring  = nullptr; // [5, n_gdp_layers, conv_dim, 3]
+    __nv_bfloat16* gdp_conv_ring  = nullptr; // [8, n_gdp_layers, conv_dim, 3] (ring8 exact fit for K<=6/T=7)
     float*         gdp_ssm_anchor = nullptr; // [n_gdp_layers, n_gdp_heads, 64, 128]
-    float*         gdp_ssm_replay = nullptr; // [2, 3, n_gdp_layers, ssm_replay_layer_floats]
-    int     gdp_committed_buf     = 0;       // Active committed conv ring index in 0..4
-    uint8_t gdp_pending_tau       = 0;       // 0..3 accepted spec rows pending deferred replay into anchor
+    float*         gdp_ssm_replay = nullptr; // [2, 6, n_gdp_layers, ssm_replay_layer_floats] (GDP_SPEC_MAX=6 => K<=6 production)
+    int     gdp_committed_buf     = 0;       // Active committed conv ring index in 0..7
+    uint8_t gdp_pending_tau       = 0;       // 0..6 accepted spec rows pending deferred replay into anchor (K<=6)
     uint8_t gdp_replay_read_bank  = 0;       // 0 or 1: bank holding pending replay records
 
     __nv_bfloat16* gdp_conv_state_ptr() const {
@@ -403,7 +411,7 @@ struct SequenceState {
 
 // Round 6 + Round 13: Bit-identical multi-rank GPU conditional stopping-time config for Fused MTP+Trunk+Verify Super-Graph!
 struct FusedSpecCondCfg {
-    float   sw_ema[5];      // session Rao-Blackwellized survival EMAs (0..4)
+    float   sw_ema[6];      // session Rao-Blackwellized survival EMAs (0..5; B1 graph still caps K<=5, stride is 6)
     int32_t k_min;          // minimum draft depth (1..5)
     int32_t k_max;          // maximum draft depth (1..5 on FITQ2 TP=2, 1..4 on TP=4)
     float   rho;            // opportunity cost (tok/ms)
@@ -419,26 +427,36 @@ struct FusedSpecCondCfg {
 // Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) zero-sync 4-rank CUDA 13 conditional super-graph config & device state!
 struct FusedMultiSpecCfg {
     int32_t B;                       // 2..8
-    int32_t r_cap;                   // max total trunk rows R (<= 4*B, <= 32)
+    int32_t r_cap;                   // max total trunk rows R (<= 32; env override, default 7*B for B<=3 else 5*B)
     int32_t is_master;               // 1 on rank 0, 0 on workers
     int32_t mtp_score_stride;
     int32_t kv_layer_stride_rows;
     float   rho;                     // aggregate opportunity cost (agg tok/ms)
     float   cost_k2_ms;              // marginal latency per lane K=1 -> K=2
     float   cost_k3_ms;              // marginal latency per lane K=2 -> K=3
-    float   cost_k4_ms;              // Round 13 R3 (FITQ2 TP=2): marginal latency per lane K=3 -> K=4 (within r_cap=4*B!)
-    float   q_k4_thresh;             // Round 13 R3 (FITQ2 TP=2): min q across d=0..2 to promote 1 hot lane to K=4
-    float   cliff_16_ms;             // Round 18 D4 (FITQ2 TP=4 B=5..8): fixed latency cliff when crossing R=16 -> 17+ (NM=2->3 + d=1 wave)
-    int32_t k_min[8];                // per-lane min depth (1..3)
-    int32_t k_max[8];                // per-lane max depth (1..4 on FITQ2 TP=2, 1..3 elsewhere)
+    float   cost_k4_ms;              // FITQ2 TP=2: marginal latency per lane K=3 -> K=4 (within r_cap)
+    float   q_k4_thresh;             // FITQ2 TP=2: min q across d=0..2 to promote 1 hot lane to K=4
+    float   cliff_16_ms;             // FITQ2 TP=4 B=5..8: fixed latency cliff when crossing R=16 -> 17+
+    int32_t k_min[8];                // per-lane GPU min depth (1..3)
+    int32_t k_max[8];                // per-lane GPU max depth (1..4 on FITQ2 TP=2, 1..3 elsewhere); unused for copy lanes
     int32_t mtp_base_pos[8];
-    float   sw_ema[8][4];            // [b][d] survival EMA
-    float   draft_temp[8][4];        // [b][d] proposal temperature
-    float   draft_minp[8][4];        // [b][d] proposal min_p
+    float   sw_ema[8][DRAFT_PROP_STRIDE];      // [b][d] survival EMA (d=0..5)
+    float   draft_temp[8][DRAFT_PROP_STRIDE];  // [b][d] proposal temperature
+    float   draft_minp[8][DRAFT_PROP_STRIDE];  // [b][d] proposal min_p
     float   target_temp[8];
     float   target_minp[8];
     uint64_t rng_key[8];
     uint64_t rng_step[8];
+    // Copy-aware fused-multi contract:
+    //   copy_total_k[b] > 0 => pure-copy lane: g=0, total K=copy_total_k[b], rows 1..K are Dirac copy (prop_mode=1, k_sparse=0).
+    //   copy_total_k[b] == 0 => GPU lane: g=total K chosen in graph, rows 1..K sparse GPU (prop_mode=2, k_sparse=K).
+    // Hybrid prefixes are routed through the legacy path for B>=2.
+    int32_t copy_total_k[8];         // planned pure-copy total K (0 for GPU lanes)
+    int32_t greedy[8];               // per-lane target greedy flag
+    int32_t m_gpu;                   // number of compact GPU MTP lanes
+    int32_t gpu_lanes[8];            // compact GPU row -> logical lane b
+    int32_t r_min;                   // minimum total trunk rows R for this batch
+    int32_t r_max_branch;            // max branch R = min(32, r_cap, r_min + 2*m_gpu + 1)
     uint8_t*        kv_cache[8];
     uint8_t*        idx_cache[8];
     const uint32_t* page_table[8];
@@ -448,9 +466,11 @@ struct FusedMultiSpecState {
     int32_t m1;
     int32_t m2;
     int32_t m3;
-    int32_t active_d1[8];  // logical lane indices continuing to d=1
-    int32_t active_d2[8];  // logical lane indices continuing to d=2
-    int32_t active_d3[8];  // logical lane indices continuing to d=3 (Round 13 R3: m3 in {0, 1})
+    int32_t active_d1[8];  // compact GPU lane -> logical lane b continuing to d=1
+    int32_t active_d2[8];  // compact GPU lane -> logical lane b continuing to d=2
+    int32_t active_d3[8];  // compact GPU lane -> logical lane b continuing to d=3 (m3 in {0, 1})
+    int32_t chosen_total_k[8]; // logical lane b -> final total K written by finalizer
+    int32_t chosen_gpu_k[8];   // logical lane b -> GPU prefix g (0 for pure copy)
     float   w1_est[8];     // per-lane d=0 estimated w1 (used at d=2 decision)
     float   w2_est[8];     // per-lane d=1 estimated w2 (used at d=2/d=3 decision)
 };

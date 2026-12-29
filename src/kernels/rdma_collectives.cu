@@ -1793,7 +1793,7 @@ __global__ void __launch_bounds__(256) rdma_dist_verify_gather_kernel(
     const RdmaSparsePair* __restrict__ local_pairs,
     const int32_t* __restrict__ local_pair_cnt,
     const int32_t* __restrict__ single_owner_per_row,
-    int R, int tile_stride, int sparse_max_k,
+    int R, int tile_stride, int sparse_max_k, int max_p,
     double* __restrict__ out_tile_z_in,
     double* __restrict__ out_tile_z_out,
     double* __restrict__ out_tile_best_key,
@@ -1805,9 +1805,15 @@ __global__ void __launch_bounds__(256) rdma_dist_verify_gather_kernel(
     const int slot   = rdma_slot(s);
     const uint32_t sum_off  = 16u;
     const uint32_t pair_off = sum_off + static_cast<uint32_t>(R * sizeof(RdmaVerifySummary));
-    const uint32_t max_p    = 16384u;
+    // Caller-propagated pair cap (32768); also clamp to the RDMA slot byte capacity.
+    uint32_t max_p_u = (max_p > 0) ? static_cast<uint32_t>(max_p) : 0u;
+    if (pair_off >= RDMA_SLOT_CAP) max_p_u = 0u;
+    else {
+        const uint32_t slot_pair_cap = static_cast<uint32_t>((RDMA_SLOT_CAP - pair_off) / sizeof(RdmaSparsePair));
+        if (max_p_u > slot_pair_cap) max_p_u = slot_pair_cap;
+    }
     uint32_t my_cnt         = static_cast<uint32_t>(local_pair_cnt[0]);
-    if (my_cnt > max_p) my_cnt = max_p;
+    if (my_cnt > max_p_u) my_cnt = max_p_u;
 
     if (ch.rank != 0) {
         uint8_t* sb = ch.src[slot][ch.rank];
@@ -1853,7 +1859,7 @@ __global__ void __launch_bounds__(256) rdma_dist_verify_gather_kernel(
     for (int k = 1; k < ch.world; ++k) {
         const uint8_t* src_k = ch.src[slot][k];
         uint32_t cnt_k = rdma_ld_cv32b(reinterpret_cast<const uint32_t*>(src_k));
-        if (cnt_k > max_p) cnt_k = max_p;
+        if (cnt_k > max_p_u) cnt_k = max_p_u;
 
         for (int r = static_cast<int>(threadIdx.x); r < R; r += blockDim.x) {
             const uint8_t* rp = src_k + sum_off + static_cast<size_t>(r) * sizeof(RdmaVerifySummary);
@@ -6940,7 +6946,7 @@ void launch_rdma_dist_verify_gather(
     const RdmaSparsePair* local_pairs,
     const int32_t* local_pair_cnt,
     const int32_t* single_owner_per_row,
-    int R, int tile_stride, int sparse_max_k,
+    int R, int tile_stride, int sparse_max_k, int max_p,
     double* out_tile_z_in,
     double* out_tile_z_out,
     double* out_tile_best_key,
@@ -6952,7 +6958,7 @@ void launch_rdma_dist_verify_gather(
     if (R <= 0) return;
     rdma_dist_verify_gather_kernel<<<1, 256, 0, stream>>>(
         ch, local_summaries, local_pairs, local_pair_cnt, single_owner_per_row,
-        R, tile_stride, sparse_max_k,
+        R, tile_stride, sparse_max_k, max_p,
         out_tile_z_in, out_tile_z_out, out_tile_best_key, out_tile_best_id,
         out_single_lgt, out_target_lgt);
 }
