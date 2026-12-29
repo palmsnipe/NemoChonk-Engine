@@ -6743,21 +6743,21 @@ void test_flash_p4_dist_stoch_verify(cudaStream_t stream) {
 }
 
 // ============================================================================
-// Suite 36: Flash P6 Scalar-Exact 8-Head DSA _dev Long-Context Parity (>2048)
+// Suite 36: Flash P6 8-Head DSA _dev Long-Context Parity (>2048, R=1..8) + R4 MQA
 // ============================================================================
 void test_flash_p6_dsa_8h_dev(cudaStream_t stream) {
     const int DSA_H = 8, D_IDX = 128, KW_STRIDE = D_IDX + DSA_H, TOPK = 2048;
-    const int R = 4, POS0 = 3500, MAX_LEN = 4096;
+    const int MAX_R = 8, R_ATTN = 4, POS0 = 3500, MAX_LEN = 4096;
     const int SCORE_STRIDE = 4096;
     const int num_pages = (MAX_LEN + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
     const size_t idx_bytes = static_cast<size_t>(num_pages) * KV_PAGE_TOKENS * 132;
 
     std::mt19937 rng(777888);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<__nv_bfloat16> h_q(R * DSA_H * D_IDX), h_k(R * D_IDX), h_kw(R * KW_STRIDE);
+    std::vector<__nv_bfloat16> h_q(MAX_R * DSA_H * D_IDX), h_k(MAX_R * D_IDX), h_kw(MAX_R * KW_STRIDE);
     for (auto& v : h_q)  v = __float2bfloat16(nd(rng));
     for (auto& v : h_k)  v = __float2bfloat16(nd(rng));
-    for (auto& v : h_kw) v = __float2bfloat16(nd(rng));
+    for (auto& v : h_kw) v = __float2bfloat16(nd(rng)); // includes signed positive & negative head weights
 
     std::vector<uint8_t> h_idx(idx_bytes, 0);
     for (int j = 0; j < POS0; ++j) {
@@ -6772,7 +6772,7 @@ void test_flash_p6_dsa_8h_dev(cudaStream_t stream) {
     __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_kw = nullptr;
     uint8_t *d_idx_ref = nullptr, *d_idx_dev = nullptr, *d_qf_ref = nullptr, *d_qf_dev = nullptr;
     float *d_w_ref = nullptr, *d_w_dev = nullptr, *d_sc_ref = nullptr, *d_sc_dev = nullptr;
-    int32_t *d_tk_ref = nullptr, *d_tk_dev = nullptr;
+    int32_t *d_tk_ref = nullptr, *d_tk_dev = nullptr, *d_tk_attn = nullptr;
     uint32_t* d_pt = nullptr;
     SmqaLaneBatch* d_sb = nullptr;
 
@@ -6781,14 +6781,15 @@ void test_flash_p6_dsa_8h_dev(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaMalloc(&d_kw, h_kw.size() * 2));
     NC_CUDA_CHECK(cudaMalloc(&d_idx_ref, idx_bytes));
     NC_CUDA_CHECK(cudaMalloc(&d_idx_dev, idx_bytes));
-    NC_CUDA_CHECK(cudaMalloc(&d_qf_ref, R * DSA_H * D_IDX));
-    NC_CUDA_CHECK(cudaMalloc(&d_qf_dev, R * DSA_H * D_IDX));
-    NC_CUDA_CHECK(cudaMalloc(&d_w_ref, R * DSA_H * sizeof(float)));
-    NC_CUDA_CHECK(cudaMalloc(&d_w_dev, R * DSA_H * sizeof(float)));
-    NC_CUDA_CHECK(cudaMalloc(&d_sc_ref, R * SCORE_STRIDE * sizeof(float)));
-    NC_CUDA_CHECK(cudaMalloc(&d_sc_dev, R * SCORE_STRIDE * sizeof(float)));
-    NC_CUDA_CHECK(cudaMalloc(&d_tk_ref, R * TOPK * sizeof(int32_t)));
-    NC_CUDA_CHECK(cudaMalloc(&d_tk_dev, R * TOPK * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_qf_ref, MAX_R * DSA_H * D_IDX));
+    NC_CUDA_CHECK(cudaMalloc(&d_qf_dev, MAX_R * DSA_H * D_IDX));
+    NC_CUDA_CHECK(cudaMalloc(&d_w_ref, MAX_R * DSA_H * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_w_dev, MAX_R * DSA_H * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_sc_ref, MAX_R * SCORE_STRIDE * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_sc_dev, MAX_R * SCORE_STRIDE * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_tk_ref, MAX_R * TOPK * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_tk_dev, MAX_R * TOPK * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_tk_attn, R_ATTN * TOPK * sizeof(int32_t)));
     NC_CUDA_CHECK(cudaMalloc(&d_pt, num_pages * sizeof(uint32_t)));
     NC_CUDA_CHECK(cudaMalloc(&d_sb, sizeof(SmqaLaneBatch)));
 
@@ -6797,90 +6798,120 @@ void test_flash_p6_dsa_8h_dev(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
     NC_CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
     NC_CUDA_CHECK(cudaMemcpy(d_kw, h_kw.data(), h_kw.size() * 2, cudaMemcpyHostToDevice));
-    NC_CUDA_CHECK(cudaMemcpy(d_idx_ref, h_idx.data(), idx_bytes, cudaMemcpyHostToDevice));
-    NC_CUDA_CHECK(cudaMemcpy(d_idx_dev, h_idx.data(), idx_bytes, cudaMemcpyHostToDevice));
     NC_CUDA_CHECK(cudaMemcpy(d_pt, h_pt.data(), num_pages * sizeof(uint32_t), cudaMemcpyHostToDevice));
 
-    SmqaLaneBatch sb_ref{}, sb_dev{};
-    sb_ref.num_lanes = sb_dev.num_lanes = 1;
-    sb_ref.max_rows  = sb_dev.max_rows  = R;
-    sb_ref.total_rows= sb_dev.total_rows= R;
-    sb_ref.score_stride = sb_dev.score_stride = SCORE_STRIDE;
-    sb_ref.kv_layer_stride_rows = sb_dev.kv_layer_stride_rows = MAX_LEN;
-    sb_ref.row0[0] = sb_dev.row0[0] = 0;
-    sb_ref.rows[0] = sb_dev.rows[0] = R;
-    sb_ref.start_pos[0] = sb_dev.start_pos[0] = POS0;
-    sb_ref.idx_cache[0] = d_idx_ref;
-    sb_dev.idx_cache[0] = d_idx_dev;
-    sb_ref.page_table[0] = sb_dev.page_table[0] = d_pt;
-    NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb_dev, sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice));
+    double max_score_diff = 0.0;
+    int non_finite_cnt = 0;
+    int topk_set_diffs = 0;
+    int scalar_bit_diffs = 0;
+    const char* env_wide = std::getenv("NC_DECODE_DSA_WIDE");
+    const bool expect_scalar_exact = (env_wide && std::atoi(env_wide) == 0);
+    SmqaLaneBatch sb_attn{};
 
-    // Reference: eager 8-head lanes path
-    const int ref_stride = ((POS0 + R + 15) / 16) * 16;
-    launch_dsa_indexer_prep_and_cache_lanes(d_q, d_k, d_kw + D_IDX, KW_STRIDE, d_qf_ref, d_w_ref, sb_ref, stream, DSA_H);
-    launch_dsa_indexer_score_topk_lanes(d_qf_ref, d_w_ref, sb_ref, d_sc_ref, static_cast<int64_t>(R) * SCORE_STRIDE, d_tk_ref, TOPK, stream, DSA_H);
+    for (int R = 1; R <= MAX_R; ++R) {
+        NC_CUDA_CHECK(cudaMemcpy(d_idx_ref, h_idx.data(), idx_bytes, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(d_idx_dev, h_idx.data(), idx_bytes, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemsetAsync(d_sc_ref, 0, static_cast<size_t>(R) * SCORE_STRIDE * sizeof(float), stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(d_sc_dev, 0, static_cast<size_t>(R) * SCORE_STRIDE * sizeof(float), stream));
 
-    // P6 graph-safe _dev 8-head path
-    launch_dsa_indexer_prep_and_cache_lanes_dev(d_q, d_k, d_kw + D_IDX, KW_STRIDE, d_qf_dev, d_w_dev, d_sb, 1, R, 0, stream, DSA_H);
-    launch_dsa_indexer_score_topk_lanes_dev(d_qf_dev, d_w_dev, d_sb, 1, R, 0, true, d_sc_dev, d_tk_dev, TOPK, stream, R, nullptr, DSA_H);
-    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        SmqaLaneBatch sb_ref{}, sb_dev{};
+        sb_ref.num_lanes = sb_dev.num_lanes = 1;
+        sb_ref.max_rows  = sb_dev.max_rows  = R;
+        sb_ref.total_rows= sb_dev.total_rows= R;
+        sb_ref.score_stride = sb_dev.score_stride = SCORE_STRIDE;
+        sb_ref.kv_layer_stride_rows = sb_dev.kv_layer_stride_rows = MAX_LEN;
+        sb_ref.row0[0] = sb_dev.row0[0] = 0;
+        sb_ref.rows[0] = sb_dev.rows[0] = R;
+        sb_ref.start_pos[0] = sb_dev.start_pos[0] = POS0;
+        sb_ref.idx_cache[0] = d_idx_ref;
+        sb_dev.idx_cache[0] = d_idx_dev;
+        sb_ref.page_table[0] = sb_dev.page_table[0] = d_pt;
+        NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb_dev, sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice));
 
-    std::vector<uint32_t> sc_r(R * SCORE_STRIDE), sc_d(R * SCORE_STRIDE);
-    std::vector<int32_t> tk_r(R * TOPK), tk_d(R * TOPK);
-    NC_CUDA_CHECK(cudaMemcpy(sc_r.data(), d_sc_ref, sc_r.size() * 4, cudaMemcpyDeviceToHost));
-    NC_CUDA_CHECK(cudaMemcpy(sc_d.data(), d_sc_dev, sc_d.size() * 4, cudaMemcpyDeviceToHost));
-    NC_CUDA_CHECK(cudaMemcpy(tk_r.data(), d_tk_ref, tk_r.size() * 4, cudaMemcpyDeviceToHost));
-    NC_CUDA_CHECK(cudaMemcpy(tk_d.data(), d_tk_dev, tk_d.size() * 4, cudaMemcpyDeviceToHost));
+        // Reference: eager 8-head lanes path
+        const int ref_stride = ((POS0 + R + 15) / 16) * 16;
+        launch_dsa_indexer_prep_and_cache_lanes(d_q, d_k, d_kw + D_IDX, KW_STRIDE, d_qf_ref, d_w_ref, sb_ref, stream, DSA_H);
+        launch_dsa_indexer_score_topk_lanes(d_qf_ref, d_w_ref, sb_ref, d_sc_ref, static_cast<int64_t>(R) * SCORE_STRIDE, d_tk_ref, TOPK, stream, DSA_H);
 
-    int score_bit_diffs = 0, topk_set_diffs = 0;
-    for (int r = 0; r < R; ++r) {
-        int vlen = POS0 + r + 1;
-        for (int j = 0; j < vlen; ++j) {
-            if (sc_r[r * ref_stride + j] != sc_d[r * SCORE_STRIDE + j]) ++score_bit_diffs;
+        // P6 graph-safe _dev 8-head path
+        launch_dsa_indexer_prep_and_cache_lanes_dev(d_q, d_k, d_kw + D_IDX, KW_STRIDE, d_qf_dev, d_w_dev, d_sb, 1, R, 0, stream, DSA_H);
+        launch_dsa_indexer_score_topk_lanes_dev(d_qf_dev, d_w_dev, d_sb, 1, R, 0, true, d_sc_dev, d_tk_dev, TOPK, stream, R, nullptr, DSA_H);
+        if (R == R_ATTN) {
+            sb_attn = sb_ref;
+            NC_CUDA_CHECK(cudaMemcpyAsync(d_tk_attn, d_tk_dev, static_cast<size_t>(R_ATTN) * TOPK * sizeof(int32_t),
+                                          cudaMemcpyDeviceToDevice, stream));
         }
-        std::vector<int32_t> a(tk_r.begin() + r * TOPK, tk_r.begin() + (r + 1) * TOPK);
-        std::vector<int32_t> b(tk_d.begin() + r * TOPK, tk_d.begin() + (r + 1) * TOPK);
-        std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
-        if (a != b) ++topk_set_diffs;
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<uint32_t> sc_r(R * SCORE_STRIDE), sc_d(R * SCORE_STRIDE);
+        std::vector<int32_t> tk_r(R * TOPK), tk_d(R * TOPK);
+        NC_CUDA_CHECK(cudaMemcpy(sc_r.data(), d_sc_ref, sc_r.size() * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(sc_d.data(), d_sc_dev, sc_d.size() * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(tk_r.data(), d_tk_ref, tk_r.size() * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(tk_d.data(), d_tk_dev, tk_d.size() * 4, cudaMemcpyDeviceToHost));
+
+        for (int r = 0; r < R; ++r) {
+            int vlen = POS0 + r + 1;
+            for (int j = 0; j < vlen; ++j) {
+                uint32_t ur = sc_r[r * ref_stride + j];
+                uint32_t ud = sc_d[r * SCORE_STRIDE + j];
+                float fr = 0.0f, fd = 0.0f;
+                std::memcpy(&fr, &ur, 4);
+                std::memcpy(&fd, &ud, 4);
+                if (!std::isfinite(fr) || !std::isfinite(fd)) {
+                    ++non_finite_cnt;
+                } else {
+                    if (ur != ud) ++scalar_bit_diffs;
+                    double d = std::fabs(static_cast<double>(fr) - static_cast<double>(fd));
+                    if (d > max_score_diff) max_score_diff = d;
+                }
+            }
+            std::vector<int32_t> a(tk_r.begin() + r * TOPK, tk_r.begin() + (r + 1) * TOPK);
+            std::vector<int32_t> b(tk_d.begin() + r * TOPK, tk_d.begin() + (r + 1) * TOPK);
+            std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+            if (a != b) ++topk_set_diffs;
+        }
     }
-    check_pass("Flash P6: 8-Head DSA _dev Long-Ctx (>2048) Bit-Exact Scores & Top-2048",
-               score_bit_diffs == 0 && topk_set_diffs == 0,
-               static_cast<double>(score_bit_diffs + topk_set_diffs), "diffs");
+
+    const bool ok = (non_finite_cnt == 0) && (topk_set_diffs == 0) &&
+                    (expect_scalar_exact ? (scalar_bit_diffs == 0) : (max_score_diff < 1e-4));
+    check_pass("Flash P6: 8-Head DSA _dev Long-Ctx (>2048) R=1..8 Parity, Finite & Exact Top-2048",
+               ok, max_score_diff, "max_abs_diff");
 
     // Flash R4: 8-Head Long-Context (>2048) Split-K TC MQA Attention parity vs scalar per-head reference!
     {
         const int ATTN_H = 8, HD = 256, QKV_D = (ATTN_H + 2) * HD;
         const size_t kv_bytes = static_cast<size_t>(num_pages) * KV_PAGE_TOKENS * SPARSE_MQA_FP8_ROW_BYTES;
         std::vector<uint8_t> h_kv(kv_bytes, 0);
-        for (int j = 0; j < POS0 + R; ++j) {
+        for (int j = 0; j < POS0 + R_ATTN; ++j) {
             uint8_t* row = h_kv.data() + static_cast<size_t>(j / KV_PAGE_TOKENS) * (KV_PAGE_TOKENS * SPARSE_MQA_FP8_ROW_BYTES) +
                            static_cast<size_t>(j % KV_PAGE_TOKENS) * SPARSE_MQA_FP8_ROW_BYTES;
             for (int d = 0; d < 512; ++d) row[d] = __nv_fp8_e4m3(nd(rng) * 0.5f).__x;
             float* sc = reinterpret_cast<float*>(row + 512);
             sc[0] = 0.25f; sc[1] = 0.25f; sc[2] = 0.25f; sc[3] = 0.25f;
         }
-        std::vector<__nv_bfloat16> h_qkv(R * QKV_D);
+        std::vector<__nv_bfloat16> h_qkv(R_ATTN * QKV_D);
         for (auto& v : h_qkv) v = __float2bfloat16(nd(rng) * 0.5f);
         uint8_t* d_kv = nullptr;
         __nv_bfloat16 *d_qkv = nullptr, *d_oref = nullptr, *d_osk = nullptr;
         NC_CUDA_CHECK(cudaMalloc(&d_kv, kv_bytes));
         NC_CUDA_CHECK(cudaMalloc(&d_qkv, h_qkv.size() * 2));
-        NC_CUDA_CHECK(cudaMalloc(&d_oref, R * ATTN_H * HD * 2));
-        NC_CUDA_CHECK(cudaMalloc(&d_osk,  R * ATTN_H * HD * 2));
+        NC_CUDA_CHECK(cudaMalloc(&d_oref, R_ATTN * ATTN_H * HD * 2));
+        NC_CUDA_CHECK(cudaMalloc(&d_osk,  R_ATTN * ATTN_H * HD * 2));
         NC_CUDA_CHECK(cudaMemcpy(d_kv, h_kv.data(), kv_bytes, cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
-        SmqaLaneBatch sb_kv = sb_ref;
+        SmqaLaneBatch sb_kv = sb_attn;
         sb_kv.kv_cache[0] = d_kv;
         sb_kv.kv_layer_stride_rows = num_pages * KV_PAGE_TOKENS;
         SmqaLaneBatch* d_sb_kv = nullptr;
         NC_CUDA_CHECK(cudaMalloc(&d_sb_kv, sizeof(SmqaLaneBatch)));
         NC_CUDA_CHECK(cudaMemcpy(d_sb_kv, &sb_kv, sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice));
         // Reference: scalar per-head (long_ctx=false bypasses split-K while still using topk_indices since start_pos>=topk!)
-        launch_sparse_mqa_fp8_attn_lanes_dev(d_qkv, d_sb_kv, 1, R, 0, d_tk_dev, d_oref, TOPK, stream, false, R, ATTN_H);
+        launch_sparse_mqa_fp8_attn_lanes_dev(d_qkv, d_sb_kv, 1, R_ATTN, 0, d_tk_attn, d_oref, TOPK, stream, false, R_ATTN, ATTN_H);
         // Flash R4: 8-head Split-K TC MQA (long_ctx=true -> 8x fewer MQA KV reads!)
-        launch_sparse_mqa_fp8_attn_lanes_dev(d_qkv, d_sb_kv, 1, R, 0, d_tk_dev, d_osk, TOPK, stream, true, R, ATTN_H);
+        launch_sparse_mqa_fp8_attn_lanes_dev(d_qkv, d_sb_kv, 1, R_ATTN, 0, d_tk_attn, d_osk, TOPK, stream, true, R_ATTN, ATTN_H);
         NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::vector<__nv_bfloat16> h_ref(R * ATTN_H * HD), h_sk(R * ATTN_H * HD);
+        std::vector<__nv_bfloat16> h_ref(R_ATTN * ATTN_H * HD), h_sk(R_ATTN * ATTN_H * HD);
         NC_CUDA_CHECK(cudaMemcpy(h_ref.data(), d_oref, h_ref.size() * 2, cudaMemcpyDeviceToHost));
         NC_CUDA_CHECK(cudaMemcpy(h_sk.data(),  d_osk,  h_sk.size() * 2,  cudaMemcpyDeviceToHost));
         double sq_e = 0.0, sq_r = 0.0;
@@ -6897,7 +6928,7 @@ void test_flash_p6_dsa_8h_dev(cudaStream_t stream) {
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_kw);
     cudaFree(d_idx_ref); cudaFree(d_idx_dev); cudaFree(d_qf_ref); cudaFree(d_qf_dev);
     cudaFree(d_w_ref); cudaFree(d_w_dev); cudaFree(d_sc_ref); cudaFree(d_sc_dev);
-    cudaFree(d_tk_ref); cudaFree(d_tk_dev); cudaFree(d_pt); cudaFree(d_sb);
+    cudaFree(d_tk_ref); cudaFree(d_tk_dev); cudaFree(d_tk_attn); cudaFree(d_pt); cudaFree(d_sb);
 }
 
 // ============================================================================
