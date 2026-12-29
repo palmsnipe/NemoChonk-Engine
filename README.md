@@ -421,7 +421,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_THINKING_BUDGET` | `0` | Most reasoning tokens a reply may think before `[/THINK]` is inserted and it answers (`0`: no limit). A request's `thinking_budget` field overrides it |
 | `NC_DEFAULT_MAX_TOKENS` / `NC_MAX_OUTPUT_TOKENS` | *(unset)* | Reply cap for requests that send no `max_tokens` (CLI: `--max-output-tokens`; unset: the rest of the context window) |
 | `NC_DEFAULT_REASONING_EFFORT` | `high` | Default reasoning effort when omitted (`low`, `high`, `max`, or `none`) |
-| `NC_DIRECT_PREFIX_CACHE` | `1` | Snapshot the hybrid prefix before transient `[THINK][/THINK]` direct-answer markers (`0` to disable) |
+| `NC_DIRECT_PREFIX_CACHE` | `1` | Snapshot the hybrid prefix before the temporary direct-answer block (`0` to disable) |
 | `NC_DROP_OLD_REASONING` | `0` | Drop `reasoning_content`/`reasoning` from assistant turns before the last user turn (`0` keeps client-supplied reasoning for exact cross-turn prefix caching; `1` drops older reasoning) |
 | `NC_IPC_TIMEOUT` | `600` | Socket read timeout (seconds) for non-keepalive IPC requests |
 | `NC_W2_KMAJOR` | `1` | Single-copy `W2StripeK32` sparse ReLU² MoE W2 |
@@ -460,10 +460,13 @@ a direct answer, even if the other field requests thinking. Omit both to
 keep the default (high). Low, high and max are the native effort levels.
 
 For ordinary chat and automatic tools, the server encodes low effort and
-prefills the two native Tekken v15 tokens `[THINK][/THINK]` at the start of
-the assistant reply. These count as prompt tokens. Required and named tool
-calls keep their existing constrained headers. This requires the official
-tokenizer. The direct answer itself works with the existing engine.
+prefills a closed thinking block at the start of the assistant reply.
+Flash TP2 uses `[THINK]\n[/THINK]` with a single newline to reduce planning
+prose in direct answers. The three IDs count toward prompt usage. This also
+applies to disabled thinking on `/v1/messages`. Other profiles, older daemons
+and requests with room for only two markers and one reply token retain
+`[THINK][/THINK]`. Required and named calls keep their constrained headers.
+The official tokenizer is required.
 
 This is a prompt hint. The model can still generate a new reasoning block,
 show its work in the answer or lose accuracy. The server keeps any generated
@@ -473,10 +476,10 @@ including for clients that send it automatically on background requests.
 ### Caching direct answers
 
 Rebuild the engine and restart both services to reuse the part of a direct
-chat prompt before the empty thinking block. The next request omits that
+chat prompt before the temporary thinking block. The next request omits that
 block when serializing the assistant reply. For text-only chat with paged
-KV, the server asks the engine to snapshot the real state just before the
-two markers. The model still receives both. Exact prompt retries can also
+KV, the server asks the engine to snapshot the state just before the
+whole block. The model still receives it. Exact prompt retries can also
 hit the cache. For direct answers this replaces saving the generated tail,
 which usually cannot match re-encoded chat history.
 

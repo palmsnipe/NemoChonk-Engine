@@ -81,6 +81,7 @@ def cohort(base, model, k, width, phase, *, allow_cached_retrieval=False):
         if not answer.strip() or u["completion_tokens"] != 220 or not m["mtp_cycles"]:
             raise RuntimeError(f"Invalid output {lane} {u} {len(answer)}")
         return {
+            **replay.direct_format(reply),
             "sha": digest(data),
             "output_digest": digest(answer.encode())[:16],
             "prompt": u["prompt_tokens"],

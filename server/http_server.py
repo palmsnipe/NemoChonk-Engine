@@ -381,6 +381,19 @@ def _anthropic_to_openai_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
     return oai, stop_seqs, budget, disabled
 
 
+def _direct_suffix(tokenizer, markers: list[int], health: dict[str, Any], prompt_len: int) -> list[int]:
+    """Flash TP2 can continue an empty THINK pair with planning in the visible answer.
+    A single blank line completes the block. Only use it if the daemon can
+    checkpoint before all three IDs and we still have room for a reply.
+    """
+    if (len(markers) == 2 and health.get("direct_suffix_max", 2) >= 3
+            and prompt_len + 3 < int(health["max_seq_len"])):
+        newline = tokenizer.encode_text("\n")
+        if len(newline) == 1 and newline[0] not in markers:
+            return [markers[0], newline[0], markers[1]]
+    return markers
+
+
 def _thinking_disabled(body: dict[str, Any], effort: Any) -> tuple[bool, str]:
     """Return `(disabled, param_name)` when a caller requests direct answers without reasoning."""
     if isinstance(effort, str) and effort.strip().lower() == "none":
@@ -1051,7 +1064,10 @@ def make_handler(
             try:
                 prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools,
                                                            continue_final=continue_final)
+                health = client.health()
+                max_seq = int(health["max_seq_len"])
                 if suffix:
+                    suffix = _direct_suffix(tokenizer, suffix, health, len(prompt_ids))
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
                 if images:
@@ -1066,7 +1082,6 @@ def make_handler(
                             tmp_img_paths.append(fpath)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
-                max_seq = int(client.health()["max_seq_len"])
                 if len(prompt_ids) >= max_seq:
                     self._send_json(
                         400,
@@ -1538,7 +1553,10 @@ def make_handler(
             shm_gens: list[int] = []
             try:
                 prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools)
+                health = client.health()
+                max_seq = int(health["max_seq_len"])
                 if suffix:
+                    suffix = _direct_suffix(tokenizer, suffix, health, len(prompt_ids))
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
                 if images:
@@ -1553,7 +1571,6 @@ def make_handler(
                             tmp_img_paths.append(fpath)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
-                max_seq = int(client.health()["max_seq_len"])
                 if len(prompt_ids) >= max_seq:
                     self._send_anthropic_error(
                         400,

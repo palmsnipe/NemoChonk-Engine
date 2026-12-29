@@ -10,6 +10,17 @@ import time
 import urllib.request
 
 
+def direct_format(reply):
+    """Check the start of source-only answers without storing generated text."""
+    msg = reply["choices"][0]["message"]
+    details = reply["usage"].get("completion_tokens_details") or {}
+    content = (msg.get("content") or "").strip()
+    return {
+        "source": content.startswith(("from ", "import ", "#", '"""', "'" * 3, "class ", "def ", "```")),
+        "reason": bool(msg.get("reasoning") or msg.get("reasoning_content") or details.get("reasoning_tokens")),
+    }
+
+
 TASKS = (
     "merge timestamped event queues while deduplicating IDs",
     "parse a CSV file incrementally with quoted newlines and escaped quotes",
@@ -82,6 +93,7 @@ def request(base, model, barrier, item):
                                  {"Content-Type": "application/json"})
     first, last, usage, finish = None, None, None, None
     text = []
+    reason = False
     barrier.wait(timeout=10)
     start = time.perf_counter()
     with urllib.request.urlopen(req, timeout=720) as response:
@@ -97,6 +109,7 @@ def request(base, model, barrier, item):
             usage = ev.get("usage") or usage
             for choice in ev.get("choices", []):
                 d = choice.get("delta") or {}
+                reason |= bool(d.get("reasoning_content") or d.get("reasoning"))
                 if d.get("content") or d.get("reasoning_content") or d.get("reasoning"):
                     first = first or now
                     last = now
@@ -115,7 +128,8 @@ def request(base, model, barrier, item):
                          f"tokens={usage['completion_tokens']}, visible={bool(answer)}")
     if body["max_tokens"] == 400 and end - last > 1:
         raise RuntimeError(f"Silent stream tail of {end - last:.3f}s for {signature}")
-    return dict(start=start, first=first, end=end, sha=signature, output=usage["completion_tokens"],
+    reason |= bool((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+    return dict(start=start, first=first, end=end, sha=signature, output=usage["completion_tokens"], reason=reason,
                 output_digest=hashlib.sha256("".join(text).encode()).hexdigest()[:16],
                 prompt=usage["prompt_tokens"], hits=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
 

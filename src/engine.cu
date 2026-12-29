@@ -12474,9 +12474,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess->stats.prompt_tokens = static_cast<int>(sess->req.prompt_ids.size());
                 // Port the direct-answer split from 0e1f7ed to the Flash scheduler.
                 // Only the trusted tokenizer hint identifies transient markers.
-                if (paged_kv_enabled_ && sess->req.cache_before_suffix == 2 &&
-                    sess->stats.prompt_tokens > 2 && sess->req.images.empty()) {
-                    sess->stable_prompt_end = sess->stats.prompt_tokens - 2;
+                const int suffix = sess->req.cache_before_suffix;
+                if (paged_kv_enabled_ && (suffix == 2 || suffix == 3) &&
+                    sess->stats.prompt_tokens > suffix && sess->req.images.empty()) {
+                    sess->stable_prompt_end = sess->stats.prompt_tokens - suffix;
                 }
                 sess->t_prefill_start = std::chrono::steady_clock::now();
 
@@ -12959,7 +12960,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         publish_global_prefix(pf_slot, sess.committed_tokens, pfx_spans,
                                               chunk_last_h, sess.mtp_synced && (max_mtp_k > 0),
                                               true, lru_clock++, main_stream_);
-                        // Finish just the two marker tokens on the next prefill turn.
+                        // Finish just the transient suffix on the next prefill turn.
                         // Rotating here queues the first reply behind every other cold
                         // prompt. Normal round robin resumes after the suffix.
                         if (sess.prefill_pos == sess.stable_prompt_end) prefill_rr = pf_slot;

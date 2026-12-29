@@ -102,7 +102,7 @@ The full-pool, isolation, long retrieval and minimum memory observations below c
 
 ## Direct-answer continuation fix
 
-The direct-answer measurements below compare sharded 4M before and after the fix. The original Flash scheduler at 8300e53 accepted the HTTP tokenizer's two-token suffix hint but never used it. This branch adapts the upstream 0e1f7ed implementation to Flash. For text-only direct answers, both ranks save the recurrent state immediately before the temporary thinking markers. The final two tokens get the next prefill turn so the first response does not wait behind unrelated cold prompts. The exact prompt snapshot remains available. This optimization leaves image requests and the HTTP opt-out (`NC_DIRECT_PREFIX_CACHE=0`) unchanged.
+The direct-answer measurements below compare sharded 4M before and after the fix. The original Flash scheduler at 8300e53 accepted the HTTP tokenizer's two-token suffix hint but never used it. This branch adapts the upstream 0e1f7ed implementation to Flash. For text-only direct answers, both ranks save the recurrent state immediately before the temporary thinking markers. The temporary suffix (originally two tokens, now three with a newline on Flash TP2) gets the next prefill turn so the first response does not wait behind unrelated cold prompts. The exact prompt snapshot remains available. This optimization leaves image requests and the HTTP opt-out (`NC_DIRECT_PREFIX_CACHE=0`) unchanged.
 
 On a dedicated idle server run these checks with the actual socket and base URL.
 

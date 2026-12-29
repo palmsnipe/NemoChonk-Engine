@@ -214,6 +214,16 @@ class AnthropicMessagesTest(unittest.TestCase):
         self.assertEqual((d2["stop_reason"], d2["stop_sequence"]), ("stop_sequence", "DONE"))
         self.assertEqual(d2["content"], [{"type": "text", "text": "alpha "}])
 
+    @patch.object(FakeEngine, "health", return_value={"max_seq_len": 1048576, "direct_suffix_max": 3})
+    def test_flash_direct_suffix(self, _health):
+        st, _, _ = self.post(self.ids("Direct!</s>"), messages=[{"role": "user", "content": "hi"}],
+                             thinking={"type": "disabled"})
+        self.assertEqual(st, 200)
+        req = self.engine.requests[0]
+        self.assertEqual(req["prompt_ids"][-3:], [
+            self.tok.special_id("[THINK]"), *self.tok.encode_text("\n"), self.tok.special_id("[/THINK]")])
+        self.assertEqual(req["cache_before_suffix"], 3)
+
     def test_thinking_disabled_and_budget_and_errors(self):
         st, _, raw = self.post(
             self.ids("Direct!</s>"),

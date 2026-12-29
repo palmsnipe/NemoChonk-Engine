@@ -81,6 +81,7 @@ def main():
                     "Missing reply, unexpected cache state or unrelated traffic"
                 )
             row = {
+                **replay.direct_format(reply),
                 "task": i,
                 "sha": hashlib.sha256(data).hexdigest(),
                 "prompt": u["prompt_tokens"],
