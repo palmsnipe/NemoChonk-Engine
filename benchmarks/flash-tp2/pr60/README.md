@@ -1,5 +1,7 @@
 # Flash TP2 experiment with the eight-head FP8 scorer
 
+See the [parallel selector follow-up](parallel/) for the repeated 4K tests, controlled format check and longer-context confirmation.
+
 On two GB10 Sparks, the largest repeatable gain came from generating replies after a long prompt was cached. At 362,275 prompt tokens, sampled throughput rose from 33.0 to 47.6 tok/s over three runs. Cold prefill improved by less than 1% across the measured workloads. Short prompts produced mixed results.
 
 The candidate at `3898a6e` includes [rolliejg's PR #60](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/60) at `0bcb2e6`, forwards the grid multiplier to both ranks and logs the first wide dispatch. The scorer reuses an FP8 key tile across up to eight speculative rows. The baseline used the original `e37bc69` engine, identical to the engine in `tp2-v0.3.0` (`0ed24c4`). No weights changed.

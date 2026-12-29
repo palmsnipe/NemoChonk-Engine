@@ -17,7 +17,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def cohort(base, model, k, width, phase):
+def cohort(base, model, k, width, phase, *, allow_cached_retrieval=False):
     gate = threading.Barrier(width)
 
     def worker(lane):
@@ -39,7 +39,7 @@ def cohort(base, model, k, width, phase):
                 "stream_options": {"include_usage": True},
             }
             row = replay.request(base, model, gate, (body, expected))
-            if row["hits"] != 0:
+            if row["hits"] != 0 and not allow_cached_retrieval:
                 raise RuntimeError("Expected cold retrieval")
             return row
         task = replay.TASKS[(lane + 2 * width) % len(replay.TASKS)]
@@ -140,6 +140,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base")
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--skip-short", action="store_true", help="Skip 4K after short_dsa.py"
+    )
     args = parser.parse_args()
     base = args.base.rstrip("/")
     with urllib.request.urlopen(base + "/v1/models", timeout=5) as f:
@@ -149,6 +152,7 @@ def main():
     cases = [
         (k, w, p)
         for k, w in [(4, 1), (64, 1), (128, 1), (128, 2), (128, 4), (356, 1)]
+        if k != 4 or not args.skip_short
         for p in ("retrieve", "greedy", "sampled")
     ]
     with args.output.open("x") as out:

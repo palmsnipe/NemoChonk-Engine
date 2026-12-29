@@ -15,7 +15,10 @@ def main():
     args = parser.parse_args()
     path = args.directory
     r = list(map(json.loads, (path / "long.jsonl").read_text().splitlines()))
-    if len(r) != 18 or r[-1]["k"] != 356:
+    if len(r) not in (15, 18) or [(b["k"], b["phase"]) for b in r[-2:]] != [
+        (356, "greedy"),
+        (356, "sampled"),
+    ]:
         raise RuntimeError("Run the full suite first")
     model = "NemoChonk-Flash-422B-A24B-Preview"
     with (path / "confirm.jsonl").open("x") as f:
