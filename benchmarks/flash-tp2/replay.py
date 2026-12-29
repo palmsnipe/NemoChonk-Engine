@@ -111,7 +111,8 @@ def request(base, model, barrier, item):
     if expected is not None and answer != expected:
         raise ValueError(f"Retrieval mismatch for {signature}")
     if body["max_tokens"] == 400 and (not answer or usage["completion_tokens"] != 400):
-        raise ValueError("Incomplete coding workload")
+        raise ValueError(f"Incomplete coding workload {signature}: {finish=}, "
+                         f"tokens={usage['completion_tokens']}, visible={bool(answer)}")
     if body["max_tokens"] == 400 and end - last > 1:
         raise RuntimeError(f"Silent stream tail of {end - last:.3f}s for {signature}")
     return dict(start=start, first=first, end=end, sha=signature, output=usage["completion_tokens"],
@@ -159,23 +160,38 @@ def run(base, model, kind, width, trial, extended=False):
     with concurrent.futures.ThreadPoolExecutor(width) as pool:
         rows = list(pool.map(lambda x: request(base, model, barrier, x), items))
     out = sum(r["output"] for r in rows)
-    if health(base)["generation_tokens_total"] - before["generation_tokens_total"] != out:
+    after = health(base)
+    if after["generation_tokens_total"] - before["generation_tokens_total"] != out:
         raise RuntimeError("Generation count mismatch")
     if kind != "warmup" and any(r["hits"] != 0 for r in rows):
         raise RuntimeError("Cold batch requires zero cached tokens")
     firsts = [r["first"] for r in rows]
-    return dict(prompts=[r["prompt"] for r in rows], kind=kind, width=width, trial=trial,
+    batch = dict(prompts=[r["prompt"] for r in rows], kind=kind, width=width, trial=trial,
                 sha=[r["sha"] for r in rows],
                 median_ttft_ms=1000 * statistics.median(r["first"] - r["start"] for r in rows),
                 first_spread_ms=1000 * (max(firsts) - min(firsts)),
                 prefill=sum(r["prompt"] for r in rows) / (max(firsts) - min(r["start"] for r in rows)),
                 decode=(out - width) / (max(r["end"] for r in rows) - min(firsts)))
 
+    if kind == "code" and width > 1:
+        ends = sorted(r["end"] - min(firsts) for r in rows)
+        if after["cached_tokens_total"] != before["cached_tokens_total"]:
+            raise RuntimeError("Unexpected prompt reuse or competing request")
+        batch.update(last_end=ends[-1], finish_gap=ends[-1] - ends[0],
+                     single_tail=ends[-1] - ends[-2],
+                     drafts=after["mtp_drafted_total"] - before["mtp_drafted_total"],
+                     accepted=after["mtp_accepted_total"] - before["mtp_accepted_total"],
+                     copies=after["copy_draft_accepted_total"] - before["copy_draft_accepted_total"],
+                     outputs=[r["output_digest"] for r in rows])
+    return batch
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="HTTP root without /v1")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--multi", action="store_true",
+                      help="Six cold coding trials each at two and four streams, alternating order")
     mode.add_argument("--single", action="store_true", help="Check single-stream sampled and greedy decode")
     mode.add_argument("--extended", action="store_true",
                       help="TP2 v0.3.0 cold 4K to 128K suite, archived 16K comparison and mirror boundary")
@@ -187,10 +203,17 @@ def main():
         for row in single_stream(base, model):
             print(json.dumps(row), flush=True)
         return
-    if args.extended:
+    if args.extended or args.multi:
         h = health(base)
         if (h["max_slots"], h["kv_capacity_tokens"], h["max_seq_len"]) != (4, 4194304, 1048576):
             raise RuntimeError("Expected the four-slot 4M sharded profile")
+    if args.multi:
+        for trial in range(6):
+            for width in ((4, 2) if trial % 2 else (2, 4)):
+                print(json.dumps(run(base, model, "code", width, trial)), flush=True)
+                time.sleep(0.35)
+        return
+    if args.extended:
         plan = [("warmup", n, 0) for n in (1, 4)]
         plan += [(kind, n, 0) for kind in ("4K", "16K", "code", "64K", "128K") for n in (1, 2, 4)]
     else:

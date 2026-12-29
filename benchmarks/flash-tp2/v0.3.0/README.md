@@ -4,6 +4,8 @@ Two headless NVIDIA GB10 Sparks, NemoChonk Flash 422B A24B Preview FITQ2 at 3.5 
 
 The [follow-up measurements](followup/) compare profile C with a shorter final prefill round and single-lane verification changes.
 
+The [concurrent decode retest](concurrent/) compares six alternating trials per width, three scheduler overrides and a restart with the same TTFT policy.
+
 ## Results at four simultaneous requests
 
 Cold prefill is aggregate input tokens/s. The last two columns give median time to first content across the four requests. Each entry is one batch. See [all widths and TTFT](throughput.csv) and [request hashes](input-hashes.csv). The input lengths and hashes agree across all four builds.
