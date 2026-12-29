@@ -737,6 +737,7 @@ void set_fitq_optc_256x128_override(int mode); // -1=auto/env, 0=force 128x128, 
 void set_fitq_optc_256x128_tail_override(int mode); // -1=auto/env, 0=legacy, 1=width_m=5 + dead-mp skip
 void set_fitq_moe_m64_ldsm_override(int w1_mode, int w2_mode); // Round 26 Bet 1: -1=auto/env, 0=legacy, 1=1x8 3-stage LDSM
 void set_fitq_moe_w2_noatomic_override(int mode); // -1=env(default 0), 0=atomicAdd, 1=no-atomic slot partial + reduce
+void set_fitq_moe_m128_override(int mode); // 128-row 2-stage 1x8 LDSM MoE prefill: -1=auto/env, 0=M64, 1=M128
 
 // Quantize indexer K [T, 128] (after k_norm) into FP8 cache [start_pos..start_pos+T-1] (132 B/tok)
 // and quantize indexer Q [T, 4, 128] into FP8 + combined weights [T, 4]

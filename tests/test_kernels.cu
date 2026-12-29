@@ -13189,6 +13189,7 @@ static void test_fitq2_round26_kernels(cudaStream_t stream) {
     set_fitq_moe_m64_l2_mode(1);
 
     int diffs_w2_og10 = 0, diffs_w2_ogbf = 0, diffs_both_og10 = 0;
+    size_t diffs_m128_og10 = 0, diffs_m128_ogbf = 0;
     for (int H : hs) {
         MoeRoutedWeights moe{};
         moe.is_fitq2 = true; moe.num_experts = E; moe.hidden_dim = H; moe.latent_dim = L;
@@ -13253,6 +13254,7 @@ static void test_fitq2_round26_kernels(cudaStream_t stream) {
             NC_CUDA_CHECK(cudaMemcpy(dwts, h_wts.data(), total_slots * 4, cudaMemcpyHostToDevice));
 
             // OG10 path: legacy (0,0) vs W2-only LDSM (0,1) vs W1+W2 LDSM (1,1)
+            set_fitq_moe_m128_override(0);
             set_fitq_moe_og10(true);
             set_fitq_moe_m64_ldsm_override(0, 0);
             launch_moe_fitq2_latent(dx, dids, dwts, moe, dinter, dacc, do0, T, 16.0f, stream, dxg, dog, dgidx, dgwt);
@@ -13270,6 +13272,16 @@ static void test_fitq2_round26_kernels(cudaStream_t stream) {
                 if (h0[i] != h2[i]) ++diffs_both_og10;
             }
 
+            // M128 2-stage 1x8 LDSM OG10 vs M64 1x8 LDSM (0-bit-diff parity!)
+            set_fitq_moe_m128_override(1);
+            launch_moe_fitq2_latent(dx, dids, dwts, moe, dinter, dacc, do1, T, 16.0f, stream, dxg, dog, dgidx, dgwt);
+            set_fitq_moe_m128_override(0);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            NC_CUDA_CHECK(cudaMemcpy(h1.data(), do1, h1.size() * 2, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < h0.size(); ++i) {
+                if (h2[i] != h1[i]) ++diffs_m128_og10;
+            }
+
             // BF16 o_grouped path: legacy (0,0) vs W1+W2 LDSM (1,1)
             set_fitq_moe_og10(false);
             set_fitq_moe_m64_ldsm_override(0, 0);
@@ -13281,6 +13293,14 @@ static void test_fitq2_round26_kernels(cudaStream_t stream) {
             NC_CUDA_CHECK(cudaMemcpy(h1.data(), do1, h1.size() * 2, cudaMemcpyDeviceToHost));
             for (size_t i = 0; i < h0.size(); ++i) {
                 if (h0[i] != h1[i]) ++diffs_w2_ogbf;
+            }
+            set_fitq_moe_m128_override(1);
+            launch_moe_fitq2_latent(dx, dids, dwts, moe, dinter, dacc, do2, T, 16.0f, stream, dxg, dog, dgidx, dgwt);
+            set_fitq_moe_m128_override(-1);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            NC_CUDA_CHECK(cudaMemcpy(h2.data(), do2, h2.size() * 2, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < h0.size(); ++i) {
+                if (h1[i] != h2[i]) ++diffs_m128_ogbf;
             }
 
             cudaFree(dx); cudaFree(dids); cudaFree(dwts); cudaFree(dinter); cudaFree(dacc);
@@ -13299,6 +13319,9 @@ static void test_fitq2_round26_kernels(cudaStream_t stream) {
     check_pass("60B: FITQ2 MoE M64 W1+W2 (OG10 & BF16) 1x8 3-stage LDSM bit-exact parity",
                diffs_both_og10 == 0 && diffs_w2_ogbf == 0,
                static_cast<double>(diffs_both_og10 + diffs_w2_ogbf), "bit_diffs");
+    check_pass("60D: FITQ2 MoE M128 Q4 2-CTA/SM (OG10 & BF16) bit-exact parity vs M64",
+               diffs_m128_og10 == 0 && diffs_m128_ogbf == 0,
+               static_cast<double>(diffs_m128_og10 + diffs_m128_ogbf), "bit_diffs");
 
     // 60C: FITQ2 TP=4 uint4 register-resident RDMA wide-stream kernels vs legacy scalar (0-bit wide_streams + cos>=0.999999)
     {
