@@ -25,7 +25,7 @@ MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID,
 class ChatOptionsTest(unittest.TestCase):
     def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, image=False, **options):
         self.engine = Mock()
-        self.engine.health.return_value = {"max_seq_len": 4096}
+        self.engine.health.return_value = getattr(self, "health", {"max_seq_len": 4096})
         # Use the real forced-tool logic without loading the model vocabulary.
         self.tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
         self.tokenizer.eos_id = EOS
@@ -98,6 +98,24 @@ class ChatOptionsTest(unittest.TestCase):
                     self.assertEqual(req["max_tokens"], 7)
                     self.assertNotIn(b"[THINK]", data)
                     self.assertIn(b'"ok"', data)
+
+    @patch.dict(os.environ, NC_DIRECT_PREFIX_CACHE="1")
+    def test_flash_blank_thinking_block(self):
+        self.health = {"max_seq_len": 4096, "direct_suffix_max": 3}
+        for stream in (False, True):
+            status, _, data = self.post(stream=stream, reasoning_effort="none", cache_before_suffix=2)
+            self.assertEqual(status, 200)
+            req = self.engine.stream_tokens.call_args.args[0]
+            self.assertEqual(req["prompt_ids"], [42, THINK, 10, END_THINK])
+            self.assertEqual(req["cache_before_suffix"], 3)
+            self.assertIn(b'"ok"', data)
+        self.post(enable_thinking=False, image=True)
+        self.assertNotIn("cache_before_suffix", self.engine.stream_tokens.call_args.args[0])
+        self.post(reasoning_effort="high", cache_before_suffix=3)
+        self.assertEqual(self.engine.stream_tokens.call_args.args[0]["prompt_ids"], [42])
+        self.health["max_seq_len"] = 4
+        self.post(thinking=False, max_tokens=1)
+        self.assertEqual(self.engine.stream_tokens.call_args.args[0]["prompt_ids"], [42, THINK, END_THINK])
 
     def test_existing_reasoning_and_forced_calls(self):
         for options in ({}, {"reasoning_effort": None}, {"reasoning_effort": "low"},

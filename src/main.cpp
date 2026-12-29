@@ -451,6 +451,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     return;
                 }
 
+                const bool flash_tp2 = engine.weights().cfg.is_flash() && engine.tp_world() == 2;
                 if (req.find("\"health\"") != std::string::npos) {
                     auto m = engine.metrics_snapshot();
                     std::ostringstream os;
@@ -458,6 +459,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << "\",\"sm\":\"" << engine.device().sm_major << "." << engine.device().sm_minor
                        << "\",\"vision\":" << ((engine.weights().vision && engine.weights().vision->loaded) ? "true" : "false")
                        << ",\"max_slots\":" << m.max_slots
+                       << ",\"direct_suffix_max\":" << (flash_tp2 ? 3 : 2)
                        << ",\"active_sessions\":" << m.active_sessions
                        << ",\"pending_requests\":" << m.pending_requests
                        << ",\"max_seq_len\":" << m.max_seq_len
@@ -504,12 +506,6 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     close(cli);
                     return;
                 }
-                // Internal hint from the direct-answer handler. Only a two-token
-                // suffix on a nonempty text prefix is currently supported.
-                if (!forced && creq.images.empty() && creq.prompt_ids.size() > 2 &&
-                    extract_json_num(req, "cache_before_suffix", 0) == 2) {
-                    creq.cache_before_suffix = 2;
-                }
                 creq.params.temperature = static_cast<float>(extract_json_num(req, "temperature", 1.0));
                 creq.params.top_p       = static_cast<float>(extract_json_num(req, "top_p", 1.0));
                 creq.params.min_p       = static_cast<float>(extract_json_num(req, "min_p", 0.005));
@@ -518,6 +514,19 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 creq.params.greedy      = (creq.params.temperature <= 1e-6f);
                 creq.params.stop_token_ids = extract_json_int_array(req, "stop_ids");
                 const std::vector<int> think_ids = extract_json_int_array(req, "think_ids");
+                // Only the tokenizer can mark a transient suffix. Keep accepting
+                // legacy two-ID clients, even those without a thinking budget.
+                if (!forced && creq.images.empty()) {
+                    const auto hint = extract_json_num(req, "cache_before_suffix", 0);
+                    const auto& ids = creq.prompt_ids;
+                    if (hint == 2 && ids.size() > 2) {
+                        creq.cache_before_suffix = 2;
+                    } else if (flash_tp2 && hint == 3 && ids.size() > 3 && think_ids.size() == 2 &&
+                               ids[ids.size()-3] == think_ids[0] && ids.back() == think_ids[1] &&
+                               ids[ids.size()-2] != think_ids[0] && ids[ids.size()-2] != think_ids[1]) {
+                        creq.cache_before_suffix = 3;
+                    }
+                }
                 if (think_ids.size() == 2) {
                     creq.think_budget.init(static_cast<int>(extract_json_num(req, "thinking_budget", 0)),
                                            think_ids[0], think_ids[1], extract_json_num(req, "in_think", 0) != 0);

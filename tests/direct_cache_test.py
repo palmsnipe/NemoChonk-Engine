@@ -10,6 +10,8 @@ import threading
 
 def infer(path, ids, hint=0, limit=1):
     body = dict(prompt_ids=ids, temperature=0.0, seed=2304, max_tokens=limit, stop_ids=[])
+    if hint == 3:
+        body["think_ids"] = [34, 35]
     if hint:
         body["cache_before_suffix"] = hint
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -49,6 +51,20 @@ def test(path, mtp):
         check(0, base+marker, hint)
         check(0, base+[9, 4521, 1124]+marker, 2)
     passed.append("no hint or unsupported hint")
+    # Flash TP2 also accepts a blank line between the control IDs.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(10)
+        client.connect(path)
+        client.sendall(b'{"health":true}\n')
+        health = json.loads(client.makefile("rb").readline())
+    if health.get("direct_suffix_max", 2) >= 3:
+        blank = [34, 1010, 35]
+        for size in (3, 254, 255, 256, 257, 4095, 4096, 4097):
+            base = fresh(size)
+            check(0, base+blank, 3, 7)
+            check(size+3, base+blank, 3)
+            check(size, base+[9, 2005, 10, 7522, 2, 7, 5008, 8]+blank, 3, 24)
+        passed.append("blank THINK: 8 prefix lengths, exact repeats and continuations")
     for size in (3, 63, 255, 256, 257, 511, 512, 1023, 1024, 1025, 2051, 4095, 4096, 4097):
         base = fresh(size)
         check(0, base+marker, 2, 7)

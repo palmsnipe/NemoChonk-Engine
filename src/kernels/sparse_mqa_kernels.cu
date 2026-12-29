@@ -1,3 +1,4 @@
+#include "nc_decode_rank.cuh"
 #include "nc_kernels.cuh"
 
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cfloat>
+#include <cstdio>
 
 namespace nc {
 
@@ -3881,6 +3883,187 @@ __global__ void dsa_indexer_score_lanes_dev_wide_kernel(
     }
 }
 
+
+// Flash 8-Head Cooperative K-Reuse Native FP8 TC Decode Indexer
+// Grid: dim3(ctas_per_lane, num_lanes), Block: 128 threads (4 warps)
+// Loads ALL R=1..8 query rows x 8 heads ONCE into s_Q[64][128] (8 KiB XOR-swizzled),
+// streams BK=32 keys ONCE from IndexPage via double-buffered cp.async.cg.L2::256,
+// computes 2 rows x 8 heads per mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32!
+__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ weights,
+    const SmqaLaneBatch* __restrict__ d_batch,
+    int cache_layer_idx,
+    float* __restrict__ scores,
+    int topk)
+{
+    const SmqaLaneBatch& batch = *d_batch;
+    const int l = blockIdx.y;
+    if (l >= batch.num_lanes) return;
+    const int R = batch.rows[l];
+    if (R <= 0 || R > 8) return;
+    const int start_pos = batch.start_pos[l];
+    const int lane_max_valid = start_pos + R;
+    if (lane_max_valid <= topk) return;
+
+    const int total_tiles = (lane_max_valid + 31) >> 5;
+    const int tile_start  = blockIdx.x;
+    if (tile_start >= total_tiles) return;
+
+    const int row0 = batch.row0[l];
+    const int score_stride = batch.score_stride;
+    const uint8_t* idx_layer = batch.idx_cache[l] +
+        static_cast<size_t>(cache_layer_idx) * idx_aligned_layer_bytes(batch.kv_layer_stride_rows);
+
+    const int tid  = threadIdx.x; // 0..127 (4 warps)
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;    // 0..31
+    const int g    = lane >> 2;   // 0..7  (head h in A; key offset in B)
+    const int r    = lane & 3;    // 0..3  (2 keys per lane: 2*r, 2*r+1)
+
+    __align__(16) __shared__ uint8_t s_Q[64][128];     // 8,192 B (up to 8 rows x 8 heads, XOR-swizzled)
+    __align__(16) __shared__ uint8_t s_K[2][32][128];  // 8,192 B (double-buffered, XOR-swizzled)
+    __align__(16) __shared__ float   s_ksc[2][32];     //   256 B
+    __shared__ float s_W[64];                          //   256 B
+
+    const int num_pairs = (R + 1) >> 1; // 1..4 pairs of rows (each pair = 16 mma rows)
+    {
+        const int c16    = tid & 7;  // 0..7 (16B chunks across D=128)
+        const int qm_loc = tid >> 3; // 0..15
+        for (int p = 0; p < num_pairs; ++p) {
+            const int qm = (p << 4) + qm_loc;
+            const int tq = qm >> 3; // 0..7
+            const int h  = qm & 7;  // 0..7
+            const int sw = (c16 ^ h) << 4;
+            uint8_t* dst = &s_Q[qm][sw];
+            if (tq < R) {
+                const int g_row = row0 + tq;
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(
+                        q_fp8 + (static_cast<int64_t>(g_row) * 8 + h) * 128 + (c16 << 4));
+                if (c16 == 0) s_W[qm] = weights[static_cast<int64_t>(g_row) * 8 + h];
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                if (c16 == 0) s_W[qm] = 0.0f;
+            }
+        }
+    }
+
+    const uint32_t* pt = batch.page_table[l];
+    auto issue_k32 = [&](int stage, int tile_idx) {
+        const int j_base = tile_idx << 5; // multiple of 32 -> all 32 keys lie inside ONE IndexPage
+        const uint32_t page = resolve_phys_page(pt, j_base >> 8);
+        const int off = j_base & 255;
+        const uint8_t* page_ptr = idx_layer + static_cast<size_t>(page) * INDEXER_PAGE_BYTES;
+        const uint8_t* k_tile   = page_ptr + static_cast<size_t>(off) * 128;
+        const int c16 = tid & 7;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int ki = pass * 16 + (tid >> 3); // 0..31
+            const bool ok = (j_base + ki) < lane_max_valid;
+            cp_async_cg_16_mqa_l2<256>(&s_K[stage][ki][(c16 ^ (ki & 7)) << 4],
+                                       k_tile + (ki << 7) + (c16 << 4), ok);
+        }
+        if (tid < 8) {
+            const uint8_t* sc_src = page_ptr + INDEXER_PAGE_K_BYTES + static_cast<size_t>(off) * 4 + (tid << 4);
+            cp_async_cg_16_mqa(reinterpret_cast<uint8_t*>(&s_ksc[stage][0]) + (tid << 4), sc_src, true);
+        }
+    };
+
+    issue_k32(0, tile_start);
+    cp_async_commit_mqa();
+    __syncthreads();
+
+    const int sw_g   = (g << 4);
+    const int k_warp = warp * 8;
+
+    int step = 0;
+    for (int tile = tile_start; tile < total_tiles; tile += gridDim.x, ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        const int nxt_tile = tile + gridDim.x;
+        if (nxt_tile < total_tiles) {
+            issue_k32(nxt, nxt_tile);
+            cp_async_commit_mqa();
+            cp_async_wait_mqa<1>();
+        } else {
+            cp_async_wait_mqa<0>();
+        }
+        __syncthreads();
+
+        // Load K tile fragment ONCE into registers and reuse across all R query rows!
+        const uint8_t* k_ptr = &s_K[cur][k_warp + g][0];
+        uint32_t kb0[4], kb1[4];
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int off0 = (ks * 32 + 4 * r) ^ sw_g;
+            const int off1 = (ks * 32 + 16 + 4 * r) ^ sw_g;
+            kb0[ks] = *reinterpret_cast<const uint32_t*>(k_ptr + off0);
+            kb1[ks] = *reinterpret_cast<const uint32_t*>(k_ptr + off1);
+        }
+
+        const int kc0 = k_warp + 2 * r;
+        const int kc1 = kc0 + 1;
+        const int j0  = (tile << 5) + kc0;
+        const int j1  = j0 + 1;
+        const float ks0 = (g == 0) ? s_ksc[cur][kc0] : 0.0f;
+        const float ks1 = (g == 0) ? s_ksc[cur][kc1] : 0.0f;
+
+        for (int p = 0; p < num_pairs; ++p) {
+            const int q_base = p << 4;
+            const int t_lo   = p << 1;
+            const int t_hi   = t_lo + 1;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int off0 = (ks * 32 + 4 * r) ^ sw_g;
+                const int off1 = (ks * 32 + 16 + 4 * r) ^ sw_g;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Q[q_base + g    ][off0]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Q[q_base + g + 8][off0]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Q[q_base + g    ][off1]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Q[q_base + g + 8][off1]);
+                mma_m16n8k32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, kb0[ks], kb1[ks]);
+            }
+
+            // Exact ReLU before 8-head weighted sum; 3 warp shuffles (xor 4, 8, 16) reduce all g=0..7 at fixed r!
+            const float w_lo = s_W[q_base + g];
+            float v0 = w_lo * fmaxf(0.0f, d0);
+            float v1 = w_lo * fmaxf(0.0f, d1);
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 16);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 16);
+
+            if (g == 0) {
+                const int lim_lo = (t_lo < R && (start_pos + t_lo + 1 > topk)) ? (start_pos + t_lo) : -1;
+                if (j0 <= lim_lo) scores[static_cast<int64_t>(row0 + t_lo) * score_stride + j0] = v0 * ks0;
+                if (j1 <= lim_lo) scores[static_cast<int64_t>(row0 + t_lo) * score_stride + j1] = v1 * ks1;
+            }
+
+            if (t_hi < R) {
+                const float w_hi = s_W[q_base + g + 8];
+                float v2 = w_hi * fmaxf(0.0f, d2);
+                float v3 = w_hi * fmaxf(0.0f, d3);
+                v2 += __shfl_xor_sync(0xffffffffu, v2, 4);
+                v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
+                v2 += __shfl_xor_sync(0xffffffffu, v2, 16);
+                v3 += __shfl_xor_sync(0xffffffffu, v3, 4);
+                v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
+                v3 += __shfl_xor_sync(0xffffffffu, v3, 16);
+
+                if (g == 0) {
+                    const int lim_hi = (start_pos + t_hi + 1 > topk) ? (start_pos + t_hi) : -1;
+                    if (j0 <= lim_hi) scores[static_cast<int64_t>(row0 + t_hi) * score_stride + j0] = v2 * ks0;
+                    if (j1 <= lim_hi) scores[static_cast<int64_t>(row0 + t_hi) * score_stride + j1] = v3 * ks1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Round 10 P1-C: CUDA-Graph-Safe Flattened-Queue Shared-Prefix Native FP8 TC Decode Indexer
 //   - Packs up to 4 query rows from lanes sharing immutable physical IndexPages into s_Q[16][128]
 //     (0 B extra SMEM, exact 4x IndexPage DRAM cut at C=32 K=0 / 2x at C=16 K=1!)
@@ -4252,19 +4435,8 @@ __global__ void dsa_decode_reduce_hist_kernel(
     }
     __syncthreads();
 
+    detail::decode_rank_bin<DEC_HIST_BINS>(s_hist, topk, top11_thresh + g_row, gt_total + g_row);
     if (threadIdx.x == 0) {
-        uint32_t acc = 0u;
-        uint32_t chosen = 0u;
-        for (int b = DEC_HIST_BINS - 1; b >= 0; --b) {
-            uint32_t c = s_hist[b];
-            if (acc + c >= static_cast<uint32_t>(topk)) {
-                chosen = static_cast<uint32_t>(b);
-                break;
-            }
-            acc += c;
-        }
-        top11_thresh[g_row] = chosen;
-        gt_total[g_row]     = acc;
         out_cnt[g_row]      = 0u;
         cand_cnt[g_row]     = 0u;
     }
@@ -4365,6 +4537,7 @@ __global__ void dsa_decode_finish_boundary_kernel(
     __shared__ uint32_t prefix_bits;
     __shared__ uint32_t remaining_k;
     __shared__ uint32_t write_cnt;
+    __shared__ uint32_t chosen, above;
 
     if (threadIdx.x == 0) {
         prefix_bits = b_thresh << 21;
@@ -4387,15 +4560,11 @@ __global__ void dsa_decode_finish_boundary_kernel(
                 hist_add_warp_agg(hist, (ord >> shift) & 0xFFu, ok && ((ord & pfx_mask) == pfx));
             }
             __syncthreads();
+            detail::decode_rank_bin<256>(hist, remaining_k, &chosen, &above);
+            __syncthreads();
             if (threadIdx.x == 0) {
-                uint32_t rem = remaining_k, chosen = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    uint32_t c = hist[b];
-                    if (c >= rem) { chosen = static_cast<uint32_t>(b); break; }
-                    rem -= c;
-                }
                 prefix_bits = (pfx & pfx_mask) | (chosen << shift);
-                remaining_k = rem;
+                remaining_k -= above;
             }
             __syncthreads();
         }
@@ -4433,15 +4602,11 @@ __global__ void dsa_decode_finish_boundary_kernel(
                 hist_add_warp_agg(hist, (ord >> shift) & 0xFFu, ok && ((ord & pfx_mask) == pfx));
             }
             __syncthreads();
+            detail::decode_rank_bin<256>(hist, remaining_k, &chosen, &above);
+            __syncthreads();
             if (threadIdx.x == 0) {
-                uint32_t rem = remaining_k, chosen = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    uint32_t c = hist[b];
-                    if (c >= rem) { chosen = static_cast<uint32_t>(b); break; }
-                    rem -= c;
-                }
                 prefix_bits = (pfx & pfx_mask) | (chosen << shift);
-                remaining_k = rem;
+                remaining_k -= above;
             }
             __syncthreads();
         }
@@ -7101,9 +7266,32 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     constexpr int WARPS = 8;
     dim3 score_grid(64, max_rows, num_lanes); // Fixed grid-stride (512 keys/wave) -> 100% CUDA Graph safe!
     if (dsa_n_heads == 8) {
-        dsa_indexer_score_lanes_dev_kernel<8><<<score_grid, WARPS * 32, 0, stream>>>(
-            q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
-        if (g_dsa_dec.ready && eff_rows <= DEC_MAX_ROWS && max_rows <= 7) {
+        const bool can_wide_h8 = (s_decode_dsa_wide != 0) && (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 8);
+        if (can_wide_h8 && !g_dsa_dec.ready) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+                ensure_dsa_decode_arena();
+            }
+        }
+        if (can_wide_h8 && g_dsa_dec.ready) {
+            static int s_h8_ctas_mult = -1;
+            if (s_h8_ctas_mult < 0) {
+                const char* ec = std::getenv("NC_DECODE_DSA_H8_CTAS_MULT");
+                s_h8_ctas_mult = ec ? std::max(1, std::min(4, std::atoi(ec))) : 2;
+                std::fprintf(stderr, "[dsa] selected wide FP8 8-head decode scorer (CTA multiplier %d)\n",
+                             s_h8_ctas_mult);
+            }
+            int ctas_per_lane = (g_dsa_dec.sm_count * s_h8_ctas_mult + num_lanes - 1) / num_lanes;
+            if (ctas_per_lane < 16) ctas_per_lane = 16;
+            if (ctas_per_lane > 96) ctas_per_lane = 96;
+            dim3 h8_grid(ctas_per_lane, num_lanes);
+            dsa_indexer_score_lanes_dev_wide_h8_kernel<<<h8_grid, 128, 0, stream>>>(
+                q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
+        } else {
+            dsa_indexer_score_lanes_dev_kernel<8><<<score_grid, WARPS * 32, 0, stream>>>(
+                q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
+        }
+        if (g_dsa_dec.ready && eff_rows <= DEC_MAX_ROWS && max_rows <= 8) {
             dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
             dim3 rgrid(max_rows, num_lanes);
             dsa_decode_hist11_kernel<<<sgrid, 256, 0, stream>>>(

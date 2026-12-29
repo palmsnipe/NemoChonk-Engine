@@ -20,9 +20,29 @@ This [palmsnipe fork](https://github.com/palmsnipe/NemoChonk-Engine) extends [Mi
 
 **For long conversations**, the [guarded 4M configuration](KV-SHARDING.md) provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
 
+### Flash TP2 v0.4.0 · Faster cached decode and more reliable direct answers
+
+Four agents with 128K tokens of cached context each generated **112.03 tok/s combined** across five batches on two DGX Sparks. All four cold prompts returned the right retrieval codes. Cold prefill reached **2,698 tok/s** with a median 194.36 seconds to first content and 0.82 seconds between the first and last stream starts.
+
+| Cached prompt per stream | Streams | Sampled decode, aggregate | Batches |
+|---|---:|---:|---:|
+| 4K, same coding task | 1 | 59.14 tok/s | 12 |
+| 4K, eight different tasks | 1 | 52.52 tok/s | 8 |
+| 64K | 1 | 60.56 tok/s | 1 |
+| 128K | 1 | 57.31 tok/s | 1 |
+| 128K | 2 | 75.35 tok/s | 5 |
+| 128K | 4 | 112.03 tok/s | 5 |
+| 362K | 1 | 51.77 tok/s | 3 |
+
+We measured cached coding replies at temperature 0.7 with reasoning disabled and a 220-token output limit. The four-stream batches ranged from 108.60 to 116.93 tok/s. Output and speculative acceptance vary across runs. The [full benchmark report](benchmarks/flash-tp2/pr60/direct/) compares the new direct-answer template with the same optimized engine before the template change.
+
+**Reasoning off** now uses one extra prompt token. In 20 source-only checks, 20 replies started with code or a code fence, up from eight. The same checks passed again after the long workloads. This measures response format, not code quality. See [direct answers](#direct-answers-experimental) for limitations.
+
+Thanks to [rolliejg for upstream PR #60](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/60), which reuses FP8 key tiles across speculative rows. This fork also parallelizes exact rank selection. See the [original scorer comparison with v0.3.0](benchmarks/flash-tp2/pr60/), [selector tests](benchmarks/flash-tp2/pr60/parallel/) and [guarded configuration](KV-SHARDING.md#experimental-prefill-options).
+
 ### Flash TP2 v0.3.0 · Faster long prompts and closer stream starts
 
-With four cold 128K prompts, the new 12K prefill batch processed **2,709 input tokens/s**, up 13.3% from v0.2.0. An optional shorter final round brought the four streams’ first tokens within **0.90 seconds** of each other after restart. It trades some of the median latency gain for more evenly timed responses.
+With four cold 128K prompts, the 12K prefill batch processed **2,709 input tokens/s**, up 13.3% from v0.2.0. An optional shorter final round brought the four streams’ first tokens within **0.90 seconds** of each other after restart. It trades some of the median latency gain for more evenly timed responses.
 
 | Four simultaneous 128K prompts | Aggregate prefill | Median time to first token | First-to-last start gap |
 |---|---:|---:|---:|
@@ -421,7 +441,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_THINKING_BUDGET` | `0` | Most reasoning tokens a reply may think before `[/THINK]` is inserted and it answers (`0`: no limit). A request's `thinking_budget` field overrides it |
 | `NC_DEFAULT_MAX_TOKENS` / `NC_MAX_OUTPUT_TOKENS` | *(unset)* | Reply cap for requests that send no `max_tokens` (CLI: `--max-output-tokens`; unset: the rest of the context window) |
 | `NC_DEFAULT_REASONING_EFFORT` | `high` | Default reasoning effort when omitted (`low`, `high`, `max`, or `none`) |
-| `NC_DIRECT_PREFIX_CACHE` | `1` | Snapshot the hybrid prefix before transient `[THINK][/THINK]` direct-answer markers (`0` to disable) |
+| `NC_DIRECT_PREFIX_CACHE` | `1` | Snapshot the hybrid prefix before the temporary direct-answer block (`0` to disable) |
 | `NC_DROP_OLD_REASONING` | `0` | Drop `reasoning_content`/`reasoning` from assistant turns before the last user turn (`0` keeps client-supplied reasoning for exact cross-turn prefix caching; `1` drops older reasoning) |
 | `NC_IPC_TIMEOUT` | `600` | Socket read timeout (seconds) for non-keepalive IPC requests |
 | `NC_W2_KMAJOR` | `1` | Single-copy `W2StripeK32` sparse ReLU² MoE W2 |
@@ -460,23 +480,28 @@ a direct answer, even if the other field requests thinking. Omit both to
 keep the default (high). Low, high and max are the native effort levels.
 
 For ordinary chat and automatic tools, the server encodes low effort and
-prefills the two native Tekken v15 tokens `[THINK][/THINK]` at the start of
-the assistant reply. These count as prompt tokens. Required and named tool
-calls keep their existing constrained headers. This requires the official
-tokenizer. The direct answer itself works with the existing engine.
+prefills a closed thinking block at the start of the assistant reply.
+Flash TP2 uses `[THINK]\n[/THINK]` with a single newline to reduce planning
+prose in direct answers. The three IDs count toward prompt usage. This also
+applies to disabled thinking on `/v1/messages`. Other profiles, older daemons
+and requests with room for only two markers and one reply token retain
+`[THINK][/THINK]`. Required and named calls keep their constrained headers.
+The official tokenizer is required.
 
 This is a prompt hint. The model can still generate a new reasoning block,
 show its work in the answer or lose accuracy. The server keeps any generated
 reasoning visible to the client. Previously, `"none"` fell back to high,
 including for clients that send it automatically on background requests.
 
+See the [paired direct-answer tests and two-Spark benchmarks](benchmarks/flash-tp2/pr60/direct/).
+
 ### Caching direct answers
 
 Rebuild the engine and restart both services to reuse the part of a direct
-chat prompt before the empty thinking block. The next request omits that
+chat prompt before the temporary thinking block. The next request omits that
 block when serializing the assistant reply. For text-only chat with paged
-KV, the server asks the engine to snapshot the real state just before the
-two markers. The model still receives both. Exact prompt retries can also
+KV, the server asks the engine to snapshot the state just before the
+whole block. The model still receives it. Exact prompt retries can also
 hit the cache. For direct answers this replaces saving the generated tail,
 which usually cannot match re-encoded chat history.
 

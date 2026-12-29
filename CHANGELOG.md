@@ -1,5 +1,12 @@
 # Changelog
 
+## tp2-v0.4.0 — 2026-12-29
+
+- Integrated [rolliejg’s eight-head FP8 decode scorer](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/60) and parallelized exact rank selection. Both ranks receive the grid multiplier. Eligible batches use wide scoring by default.
+- Updated Flash TP2 direct answers for OpenAI chat and Anthropic Messages. A newline between thinking markers reduces visible planning. Text-only paged requests can reuse the prefix before all three tokens. Older engines retain the two-marker path.
+- Added [matched coding and retrieval benchmarks](benchmarks/flash-tp2/pr60/direct/), direct-answer checks, and coverage of cache boundaries. Four cached 128K streams averaged 112.03 tok/s over five sampled batches.
+- Kept the guarded 4M profile opt-in. The model weights, slot count, vision placement, spark-attic allocation and memory guards are unchanged. Rebuild both ranks and update the HTTP server together.
+
 ## tp2-v0.3.0 — 2026-12-29
 
 - Added optional temporary KV mirroring and distributed sparse index scoring for long prefills on two Sparks. The layer owner still commits new KV pages.

@@ -26,6 +26,7 @@ def ask(base, model, messages):
             usage = ev.get("usage") or usage
             for choice in ev.get("choices", []):
                 delta = choice.get("delta", {})
+                assert not (delta.get("reasoning") or delta.get("reasoning_content")), "unexpected reasoning"
                 content = delta.get("content") or ""
                 if content and first is None:
                     first = time.monotonic() - t
@@ -44,6 +45,8 @@ def main():
     args = ap.parse_args()
     with urllib.request.urlopen(args.base + "/v1/models", timeout=10) as f:
         model = json.load(f)["data"][0]["id"]
+    with urllib.request.urlopen(args.base + "/health", timeout=10) as f:
+        suffix_len = json.load(f).get("direct_suffix_max", 2)
     codes = [str(732916 + 3187*i) for i in range(args.count)]
     chats = []
     for i, code in enumerate(codes):
@@ -58,7 +61,7 @@ def main():
             for i, (text, length, hits, _) in enumerate(results):
                 assert text.strip() == codes[i]
                 if previous and not args.baseline:
-                    assert hits == previous[i][1] - 2, (i, previous[i], results[i])
+                    assert hits == previous[i][1] - suffix_len, (i, previous[i], results[i])
                 chats[i].extend([dict(role="assistant", content=text),
                                  dict(role="user", content="Repeat the original six digits only.")])
             previous = results

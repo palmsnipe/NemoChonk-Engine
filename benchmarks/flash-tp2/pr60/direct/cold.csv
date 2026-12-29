@@ -1,0 +1,6 @@
+stage,size,width,mode,trials,before_prefill,before_ttft,before_spread,after_prefill,after_ttft,after_spread,requests,reasoning
+long,64,1,retrieve,1,2762.05,23.903,0.0,2758.8,23.931,0.0,1,0
+long,128,1,retrieve,1,2712.22,48.459,0.0,2707.84,48.538,0.0,1,0
+long,128,2,retrieve,1,2705.41,97.001,0.278,2699.77,97.2,0.285,2,0
+long,128,4,retrieve,1,2704.21,193.955,0.866,2698.37,194.36,0.823,4,0
+long,356,1,retrieve,1,2346.87,154.347,0.0,2342.18,154.657,0.0,1,0
