@@ -28,7 +28,7 @@ COUNTS = {
 }
 
 
-def ledger(seed, target):
+def ledger(seed, target, records=None):
     rng = random.Random(seed)
     prefix = f"{rng.getrandbits(64):016x} - Distribution centre audit. Read these independent records.\n"
     suffix = "\nReport only the six digits of the priority code on the single flagged line, without commentary."
@@ -40,12 +40,21 @@ def ledger(seed, target):
     ]
     key = str(rng.randrange(100000, 999999))
     lines[count // 3] = f"Flagged line. Priority code {key}.\n"
-    return prefix + "".join(lines[:COUNTS[seed]]) + suffix, key
+    size = COUNTS[seed] if records is None else records
+    return prefix + "".join(lines[:size]) + suffix, key
 
 
-def fixture(kind, width, trial, lane):
-    seed = {"warmup": 81000, "code": 101000, "4K": 111000, "16K": 121000}[kind]
-    seed += trial * 1000 + width * 10 + lane
+def fixture(kind, width, trial, lane, extended=False):
+    records = None
+    if extended and kind == "boundary":
+        seed, records = 1920198, 13333
+    elif extended and kind.endswith("K"):
+        k = int(kind[:-1])
+        seed = 700000 + k * 1000 + width * 10 + lane + trial * 100000
+        records = {4: 332, 16: 1316, 64: 5085, 128: 10053}[k]
+    else:
+        seed = {"warmup": 81000, "code": 101000, "4K": 111000, "16K": 121000}[kind]
+        seed += trial * 1000 + width * 10 + lane
     expected = None
     if kind == "warmup":
         text = f"Warmup {lane}. Explain the water cycle in detail."
@@ -56,7 +65,8 @@ def fixture(kind, width, trial, lane):
                 "Include type hints, docstrings and six unit tests. Return only Python source.")
         temp, limit = 0.7, 400
     else:
-        text, expected = ledger(seed, 4096 if kind == "4K" else 16384)
+        target = (records + 5) * 15 if records else (4096 if kind == "4K" else 16384)
+        text, expected = ledger(seed, target, records)
         temp, limit = 0.0, 24
     return dict(messages=[dict(role="user", content=text)], max_tokens=limit, seed=seed,
                 stream=True, stream_options=dict(include_usage=True), temperature=temp,
@@ -74,7 +84,7 @@ def request(base, model, barrier, item):
     text = []
     barrier.wait(timeout=10)
     start = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=270) as response:
+    with urllib.request.urlopen(req, timeout=720) as response:
         for raw in response:
             now = time.perf_counter()
             if not raw.startswith(b"data:"):
@@ -108,7 +118,7 @@ def request(base, model, barrier, item):
                 prompt=usage["prompt_tokens"], hits=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
 
 
-def run(base, model, kind, width, trial):
+def run(base, model, kind, width, trial, extended=False):
     def health():
         with urllib.request.urlopen(base + "/health", timeout=10) as response:
             return json.load(response)
@@ -117,7 +127,7 @@ def run(base, model, kind, width, trial):
     if before["active_sessions"] or before["pending_requests"]:
         raise RuntimeError("Use an idle server")
     barrier = threading.Barrier(width)
-    items = [fixture(kind, width, trial, i) for i in range(width)]
+    items = [fixture(kind, width, trial, i, extended) for i in range(width)]
     with concurrent.futures.ThreadPoolExecutor(width) as pool:
         rows = list(pool.map(lambda x: request(base, model, barrier, x), items))
     out = sum(r["output"] for r in rows)
@@ -126,7 +136,8 @@ def run(base, model, kind, width, trial):
     if kind != "warmup" and any(r["hits"] != 0 for r in rows):
         raise RuntimeError("Cold batch requires zero cached tokens")
     firsts = [r["first"] for r in rows]
-    return dict(kind=kind, width=width, trial=trial, sha=[r["sha"] for r in rows],
+    return dict(prompts=[r["prompt"] for r in rows], kind=kind, width=width, trial=trial,
+                sha=[r["sha"] for r in rows],
                 median_ttft_ms=1000 * statistics.median(r["first"] - r["start"] for r in rows),
                 first_spread_ms=1000 * (max(firsts) - min(firsts)),
                 prefill=sum(r["prompt"] for r in rows) / (max(firsts) - min(r["start"] for r in rows)),
@@ -136,16 +147,34 @@ def run(base, model, kind, width, trial):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="HTTP root without /v1")
+    parser.add_argument("--extended", action="store_true",
+                        help="TP2 v0.3.0 cold 4K to 128K suite followed by the archived 16K comparison")
     args = parser.parse_args()
     base = args.base.rstrip("/")
     with urllib.request.urlopen(base + "/v1/models", timeout=10) as response:
         model = json.load(response)["data"][0]["id"]
-    plan = [("warmup", n, 0) for n in (1, 2, 4)]
-    plan += [(kind, n, 0) for n in (1, 2, 4) for kind in ("code", "4K", "16K")]
+    if args.extended:
+        with urllib.request.urlopen(base + "/health", timeout=10) as response:
+            h = json.load(response)
+        if (h["max_slots"], h["kv_capacity_tokens"], h["max_seq_len"]) != (4, 4194304, 1048576):
+            raise RuntimeError("Expected the four-slot 4M sharded profile")
+        plan = [("warmup", n, 0) for n in (1, 4)]
+        plan += [(kind, n, 0) for kind in ("4K", "16K", "code", "64K", "128K") for n in (1, 2, 4)]
+    else:
+        plan = [("warmup", n, 0) for n in (1, 2, 4)]
+        plan += [(kind, n, 0) for n in (1, 2, 4) for kind in ("code", "4K", "16K")]
     plan += [("code", n, j) for j, order in enumerate(((2, 4, 1), (4, 1, 2)), 1) for n in order]
     for item in plan:
-        print(json.dumps(run(base, model, *item)), flush=True)
-        time.sleep(0.2)
+        print(json.dumps(run(base, model, *item, extended=args.extended)), flush=True)
+        time.sleep(0.35 if args.extended else 0.2)
+    if args.extended:
+        row = run(base, model, "16K", 4, 0)
+        row["kind"] = "16K-reference"
+        print(json.dumps(row), flush=True)
+        boundary = run(base, model, "boundary", 1, 0, extended=True)
+        if boundary["prompts"][0] <= 152320:
+            raise RuntimeError("Expected a prompt beyond the 96 MiB mirror")
+        print(json.dumps(boundary), flush=True)
 
 
 if __name__ == "__main__":

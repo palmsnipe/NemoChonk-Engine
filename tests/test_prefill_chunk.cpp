@@ -214,6 +214,22 @@ int main() {
     assert(!nc::mirror_fits(0, 511, bytes, page));
     assert(!nc::mirror_fits(8192, 512, bytes, page));
     assert(!nc::mirror_fits(1 << 20, 8192, bytes, page));
+    // Sweep the entire 1M window with both sharded 4M profiles. Full
+    // prefixes cross the mirror boundary and must return to owner-only KV.
+    for (int batch : {8192, 12288}) {
+        const size_t cap = size_t(batch) * 4096 * 2;
+        const size_t last = cap / page * 256;
+        assert(nc::mirror_fits(int(last) - batch, batch, cap, page));
+        assert(!nc::mirror_fits(int(last) - batch + 256, batch, cap, page));
+        for (int pos = 0; pos < (1 << 20); pos += 256) {
+            const int rows = std::min(batch, (1 << 20) - pos);
+            const bool fits = nc::mirror_fits(pos, rows, cap, page);
+            if (fits) {
+                assert(rows >= 512 && pos <= rows * 12);
+                assert((size_t(pos) + rows) * 660 <= cap);
+            }
+        }
+    }
     test_turn_position();
     test_shared_system_prompt();
     test_shared_document_in_user_turn();
