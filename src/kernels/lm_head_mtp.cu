@@ -1900,6 +1900,7 @@ __global__ void pca_finalize_sparse_draft_kernel(
 
     double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
     int32_t cnt  = (s_cnt < SPARSE_DRAFT_MAX_K) ? s_cnt : SPARSE_DRAFT_MAX_K;
+    __syncthreads(); // Ensure all warps finish reading s_dval[0] before warp 0 reuses s_dval[0] below.
 
     // 3. Normalize probs to exact FP64 probabilities AND run Philox exponential race (purpose=1)!
     double best_key = 1e300;
@@ -2134,6 +2135,7 @@ __global__ void dense_draft_finalize_kernel(
 
     int32_t raw_cnt = arena_counts[d.prop_slot];
     int32_t cnt = (raw_cnt < SPARSE_DRAFT_MAX_K) ? raw_cnt : SPARSE_DRAFT_MAX_K;
+    __syncthreads(); // Prevent WAR race on arena_counts[d.prop_slot] before tid == 0 clamps it.
     if (tid == 0) arena_counts[d.prop_slot] = cnt;
 
     int32_t* out_ids   = arena_ids + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
@@ -2165,6 +2167,7 @@ __global__ void dense_draft_finalize_kernel(
     }
     __syncthreads();
     double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
+    __syncthreads(); // Ensure all warps finish reading s_dval[0] before warp 0 reuses s_dval[0] below.
 
     double best_key = 1e300;
     int32_t best_id = s_argmax;
@@ -3273,6 +3276,7 @@ __global__ void dist_draft_finalize_kernel(
 
     int32_t raw_cnt = arena_counts[d.prop_slot];
     int32_t cnt = (raw_cnt < SPARSE_DRAFT_MAX_K) ? raw_cnt : SPARSE_DRAFT_MAX_K;
+    __syncthreads(); // Prevent WAR race on arena_counts[d.prop_slot] before tid == 0 clamps it.
     if (tid == 0) arena_counts[d.prop_slot] = cnt;
 
     int32_t*  out_ids   = arena_ids     + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
@@ -3304,6 +3308,7 @@ __global__ void dist_draft_finalize_kernel(
     }
     __syncthreads();
     double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
+    __syncthreads(); // Ensure all warps finish reading s_dval[0] before warp 0 reuses s_dval[0] below.
 
     double best_key = 1e300;
     int32_t best_id = gargmax;
@@ -3605,6 +3610,7 @@ __global__ void dist_pca_draft_finalize_kernel(
 
     const int    cnt   = s_didx[0];
     const double inv_z = s_dval[0];
+    __syncthreads(); // Ensure all warps finish reading s_didx[0]/s_dval[0] before warp 0 reuses them below.
     if (cnt == raw_cnt) {
         for (int m = tid; m < cnt; m += blockDim.x) {
             out_probs[m] *= inv_z;
