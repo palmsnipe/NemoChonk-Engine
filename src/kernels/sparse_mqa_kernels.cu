@@ -6,6 +6,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cfloat>
+#include <cstdio>
 
 namespace nc {
 
@@ -7294,6 +7295,8 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             if (s_h8_ctas_mult < 0) {
                 const char* ec = std::getenv("NC_DECODE_DSA_H8_CTAS_MULT");
                 s_h8_ctas_mult = ec ? std::max(1, std::min(4, std::atoi(ec))) : 2;
+                std::fprintf(stderr, "[dsa] selected wide FP8 8-head decode scorer (CTA multiplier %d)\n",
+                             s_h8_ctas_mult);
             }
             int ctas_per_lane = (g_dsa_dec.sm_count * s_h8_ctas_mult + num_lanes - 1) / num_lanes;
             if (ctas_per_lane < 16) ctas_per_lane = 16;
