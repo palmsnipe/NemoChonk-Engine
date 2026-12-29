@@ -1,5 +1,12 @@
 # Changelog
 
+## tp2-v0.3.0 — 2026-12-29
+
+- Added optional temporary KV mirroring and distributed sparse index scoring for long prefills on two Sparks. The layer owner still commits new KV pages.
+- Added a compact scratch layout for 12,288-row prefill batches with the 4M pool. The launcher rejects that batch size without compact scratch. The startup checks, memory reserve and watchdog requirements are unchanged.
+- Added optional short final prefill rounds for similar long prompts and paired attention for short single-lane verification and drafting graphs. All new switches default to off. See the [configuration guide](KV-SHARDING.md#experimental-prefill-options).
+- Extended the [benchmark runner](benchmarks/flash-tp2/replay.py) with long retrieval, single-stream and repeated concurrent workloads. Published [prefill measurements](benchmarks/flash-tp2/v0.3.0/) and [decode results across restarts](benchmarks/flash-tp2/v0.3.0/concurrent/). The three tested scheduler overrides remain unset.
+
 ## tp2-v0.2.0 — 2026-12-28
 
 This release integrates six changes from [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) into the Flash TP2 fork.

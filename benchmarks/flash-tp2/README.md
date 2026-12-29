@@ -2,9 +2,9 @@
 
 These measurements cover the same pair of headless GB10 systems and the same FITQ2 3.5 bpw weights, four slots, 1,048,576-token session limit and rank-1 vision. Each sharded profile borrowed 2,044 MiB per rank from spark-attic. All profiles used a 5 GiB engine reserve and the same external memory watchdogs.
 
-For experimental 4M prefill results up to four concurrent 128K requests, see the [v0.3.0 study](v0.3.0/).
+For 4M prefill results up to four concurrent 128K requests, see the [v0.3.0 study](v0.3.0/), [stream timing](v0.3.0/followup/) and [concurrent decode retest](v0.3.0/concurrent/).
 
-See the [v0.2.0 comparison with v0.1.0](v0.2.0/) for the latest tool-call, cache, throughput and repeatability results. The studies below cover the original v0.1.0 profiles.
+See the [v0.2.0 comparison with v0.1.0](v0.2.0/) for tool-call recovery and cache reuse. The studies below cover the original v0.1.0 profiles.
 
 ## Matched workloads
 
