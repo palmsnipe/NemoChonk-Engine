@@ -1,3 +1,4 @@
+#include "nc_decode_rank.cuh"
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_rdma.h"
@@ -6740,6 +6741,53 @@ void test_flash_p4_dist_stoch_verify(cudaStream_t stream) {
     cudaFree(d_acc_ref); cudaFree(d_nxt_ref); cudaFree(d_sw_ref);
     cudaFree(d_acc_dist); cudaFree(d_nxt_dist); cudaFree(d_sw_dist);
     cudaFree(d_sl); cudaFree(d_tl); cudaFree(d_sums); cudaFree(d_pairs); cudaFree(d_pcnt); cudaFree(d_sown);
+}
+
+// Compare descending radix selection against a serial CPU reference at
+// every bin, including exact boundaries, empty runs and concentrated ties.
+template <int Bins>
+__global__ void check_decode_ranks(const uint32_t* counts, const uint32_t* ranks, uint2* out) {
+    __shared__ uint32_t hist[Bins];
+    for (int i = threadIdx.x; i < Bins; i += blockDim.x) hist[i] = counts[i];
+    __syncthreads();
+    nc::detail::decode_rank_bin<Bins>(hist, ranks[blockIdx.x], &out[blockIdx.x].x, &out[blockIdx.x].y);
+}
+
+template <int Bins>
+void test_decode_ranks(cudaStream_t stream) {
+    uint32_t *d_counts = nullptr, *d_ranks = nullptr;
+    uint2* d_out = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&d_counts, Bins * sizeof(uint32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_ranks, 2 * Bins * sizeof(uint32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_out, 2 * Bins * sizeof(uint2)));
+    int errors = 0;
+    for (int mode = 0; mode < 3; ++mode) {
+        std::vector<uint32_t> counts(Bins), ranks;
+        std::vector<uint2> expected;
+        uint32_t above = 0;
+        for (int b = Bins - 1; b >= 0; --b) {
+            if (mode == 0) counts[b] = 1 + (b * 37) % 113;
+            if (mode == 1) counts[b] = b % 31 == 0 ? 97 : 0;
+            if (mode == 2) counts[b] = b == 0 ? 1048576 : 0;
+            if (!counts[b]) continue;
+            for (auto rank : {above + 1u, above + counts[b]}) {
+                ranks.push_back(rank);
+                expected.push_back(make_uint2(b, above));
+            }
+            above += counts[b];
+        }
+        std::vector<uint2> out(ranks.size());
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_counts, counts.data(), Bins * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_ranks, ranks.data(), ranks.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(d_out, 0xff, out.size() * sizeof(uint2), stream));
+        check_decode_ranks<Bins><<<ranks.size(), 256, 0, stream>>>(d_counts, d_ranks, d_out);
+        NC_CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out, out.size() * sizeof(uint2), cudaMemcpyDeviceToHost, stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (size_t i = 0; i < out.size(); ++i)
+            errors += out[i].x != expected[i].x || out[i].y != expected[i].y;
+    }
+    cudaFree(d_counts); cudaFree(d_ranks); cudaFree(d_out);
+    check_pass(Bins == 2048 ? "Decode rank 2048 bins" : "Decode rank 256 bins", errors == 0, errors, "errors");
 }
 
 // ============================================================================
@@ -13693,6 +13741,8 @@ int main(int argc, char** argv) {
     test_round10_dsa_shared_prefix(stream);
     test_flash_sharded_bf16_nosplitk(lt, stream);
     test_flash_p4_dist_stoch_verify(stream);
+    test_decode_ranks<256>(stream);
+    test_decode_ranks<2048>(stream);
     test_flash_p6_dsa_8h_dev(stream);
     test_flash_r2_quant_gemm(lt, stream);
     test_flash_r2_prefill_kernels(stream);

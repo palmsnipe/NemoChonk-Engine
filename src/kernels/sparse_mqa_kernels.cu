@@ -1,3 +1,4 @@
+#include "nc_decode_rank.cuh"
 #include "nc_kernels.cuh"
 
 #include <cmath>
@@ -4434,19 +4435,8 @@ __global__ void dsa_decode_reduce_hist_kernel(
     }
     __syncthreads();
 
+    detail::decode_rank_bin<DEC_HIST_BINS>(s_hist, topk, top11_thresh + g_row, gt_total + g_row);
     if (threadIdx.x == 0) {
-        uint32_t acc = 0u;
-        uint32_t chosen = 0u;
-        for (int b = DEC_HIST_BINS - 1; b >= 0; --b) {
-            uint32_t c = s_hist[b];
-            if (acc + c >= static_cast<uint32_t>(topk)) {
-                chosen = static_cast<uint32_t>(b);
-                break;
-            }
-            acc += c;
-        }
-        top11_thresh[g_row] = chosen;
-        gt_total[g_row]     = acc;
         out_cnt[g_row]      = 0u;
         cand_cnt[g_row]     = 0u;
     }
@@ -4547,6 +4537,7 @@ __global__ void dsa_decode_finish_boundary_kernel(
     __shared__ uint32_t prefix_bits;
     __shared__ uint32_t remaining_k;
     __shared__ uint32_t write_cnt;
+    __shared__ uint32_t chosen, above;
 
     if (threadIdx.x == 0) {
         prefix_bits = b_thresh << 21;
@@ -4569,15 +4560,11 @@ __global__ void dsa_decode_finish_boundary_kernel(
                 hist_add_warp_agg(hist, (ord >> shift) & 0xFFu, ok && ((ord & pfx_mask) == pfx));
             }
             __syncthreads();
+            detail::decode_rank_bin<256>(hist, remaining_k, &chosen, &above);
+            __syncthreads();
             if (threadIdx.x == 0) {
-                uint32_t rem = remaining_k, chosen = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    uint32_t c = hist[b];
-                    if (c >= rem) { chosen = static_cast<uint32_t>(b); break; }
-                    rem -= c;
-                }
                 prefix_bits = (pfx & pfx_mask) | (chosen << shift);
-                remaining_k = rem;
+                remaining_k -= above;
             }
             __syncthreads();
         }
@@ -4615,15 +4602,11 @@ __global__ void dsa_decode_finish_boundary_kernel(
                 hist_add_warp_agg(hist, (ord >> shift) & 0xFFu, ok && ((ord & pfx_mask) == pfx));
             }
             __syncthreads();
+            detail::decode_rank_bin<256>(hist, remaining_k, &chosen, &above);
+            __syncthreads();
             if (threadIdx.x == 0) {
-                uint32_t rem = remaining_k, chosen = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    uint32_t c = hist[b];
-                    if (c >= rem) { chosen = static_cast<uint32_t>(b); break; }
-                    rem -= c;
-                }
                 prefix_bits = (pfx & pfx_mask) | (chosen << shift);
-                remaining_k = rem;
+                remaining_k -= above;
             }
             __syncthreads();
         }
