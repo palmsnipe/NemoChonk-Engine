@@ -4728,6 +4728,7 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
 
     // 2. Peer-independent loads, issued while the NIC works
     __shared__ float smem[8];
+    __shared__ float s_wsum[16];
     __shared__ float s_write[4], s_ret[4], s_r1[4], s_r2[4];
     __shared__ alignas(16) __nv_bfloat16 s_out1[DO_A8_OUT ? 6144 : 8];
     if (tx < NS) {
@@ -4812,6 +4813,9 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
     if constexpr (DO_READ1 && DO_A8_OUT) {
         const float inv_rms = rsqrtf(block_reduce_sum_rdma<256>(ss1, smem) / static_cast<float>(D) + eps);
         uint4* sv_out = reinterpret_cast<uint4*>(s_out1);
+        uint4* ov     = (out1_normed != nullptr)
+            ? (reinterpret_cast<uint4*>(out1_normed) + static_cast<size_t>(t) * d_vec)
+            : nullptr;
         #pragma unroll
         for (int v = 0; v < NV; ++v) {
             const int dv = tx + (v << 8);
@@ -4826,6 +4830,7 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
                 (&o.x)[w] = *reinterpret_cast<const uint32_t*>(&b);
             }
             sv_out[dv] = o;
+            if (ov != nullptr) ov[dv] = o;
         }
         __syncthreads();
         const int warp_id = tx >> 5;
@@ -4833,7 +4838,10 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
         const int n_blks  = D >> 7;
         uint32_t* qm = fitq_a8.a8_q + static_cast<int64_t>(t) * (D >> 2);
         float* scm   = fitq_a8.a8_scale + static_cast<int64_t>(t) * n_blks;
-        float w_sum = 0.0f;
+        // Match standalone 16-warp fitq_rot_quant_a8_decode_kernel reduction order bit-for-bit:
+        // even passes ((blk & 8) == 0) correspond to warps 0..7, odd passes to warps 8..15.
+        float w_sum0 = 0.0f;
+        float w_sum1 = 0.0f;
         for (int blk = warp_id; blk < n_blks; blk += 8) {
             const int base = (blk << 7) + (lane << 2);
             uint2 raw = *reinterpret_cast<const uint2*>(s_out1 + base);
@@ -4851,20 +4859,25 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
             qm[(blk << 5) + lane] = packed;
             if (lane == 0) {
                 scm[blk] = sc;
-                w_sum = fmaf(sc, static_cast<float>(bsum), w_sum);
+                if ((blk & 8) == 0) w_sum0 = fmaf(sc, static_cast<float>(bsum), w_sum0);
+                else                w_sum1 = fmaf(sc, static_cast<float>(bsum), w_sum1);
             }
         }
-        if (lane == 0) smem[warp_id] = w_sum;
+        if (lane == 0) {
+            s_wsum[warp_id]     = w_sum0;
+            s_wsum[warp_id + 8] = w_sum1;
+        }
         __syncthreads();
         if (tx == 0) {
             if (fitq_a8.a8_sum != nullptr) {
                 float tot = 0.0f;
                 #pragma unroll
-                for (int w = 0; w < 8; ++w) tot += smem[w];
+                for (int w = 0; w < 16; ++w) tot += s_wsum[w];
                 fitq_a8.a8_sum[t] = tot;
             }
             if (fitq_a8.zero_sum_out != nullptr) fitq_a8.zero_sum_out[t] = 0.0f;
         }
+        __syncthreads();
     }
     {
         auto emit = [&](const uint4 (&mix)[NV], const uint4 (&nw)[NV], float ss, __nv_bfloat16* out) {
