@@ -404,6 +404,7 @@ int  g_fitq_optc_256x128_ovr = -1;    // Round 18: -1=auto/env, 0=force 128x128,
 int  g_fitq_optc_256x128_tail_ovr = -1; // Round 25 Bet 3: -1=auto/env, 0=legacy, 1=width_m=5 + dead-mp skip
 int  g_fitq_moe_m64_w1_ldsm_ovr = -1;   // Round 26 Bet 1: -1=auto/env, 0=legacy M64, 1=1x8 3-stage LDSM
 int  g_fitq_moe_m64_w2_ldsm_ovr = -1;   // Round 26 Bet 1: -1=auto/env, 0=legacy M64, 1=1x8 3-stage LDSM
+int  g_fitq_moe_w2_noatomic_ovr = -1;  // -1=env(default 0), 0=atomicAdd, 1=no-atomic slot partial + reduce
 
 static inline int fitq_decode_max_m() {
     static const int v = []() {
@@ -4122,7 +4123,9 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     FitqChunkMeta* __restrict__ chunks,
     int32_t* __restrict__ num_chunks_out,
     float* __restrict__ out_accum_f32,
-    int total_slots, int top_k, int num_experts, int total_out_f32)
+    int total_slots, int top_k, int num_experts, int total_out_f32,
+    int32_t* __restrict__ tok_to_slot = nullptr,
+    int skip_zero_out = 0)
 {
     __shared__ int32_t s_cnt[512];
     __shared__ int32_t s_off[512];
@@ -4133,13 +4136,15 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    // 1. Zero SMEM counts + zero out_accum_f32 in parallel!
+    // 1. Zero SMEM counts + zero out_accum_f32 in parallel (unless reduced deterministically without atomics)
     s_cnt[tid] = 0;
     s_cnt[tid + 256] = 0;
-    int n_f4 = total_out_f32 >> 2;
-    float4* out4 = reinterpret_cast<float4*>(out_accum_f32);
-    for (int i = tid; i < n_f4; i += 256) {
-        out4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!skip_zero_out) {
+        int n_f4 = total_out_f32 >> 2;
+        float4* out4 = reinterpret_cast<float4*>(out_accum_f32);
+        for (int i = tid; i < n_f4; i += 256) {
+            out4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
     }
     __syncthreads();
 
@@ -4223,9 +4228,14 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     // 5. Scatter gather_tok & gather_wt using SMEM cursor (s_off)!
     if (tid < total_slots) {
         int e = topk_ids[tid];
-        int dst = atomicAdd(&s_off[e], 1);
-        gather_tok[dst] = tid / top_k;
-        gather_wt[dst]  = topk_weights[tid];
+        if (e >= 0 && e < num_experts) {
+            int dst = atomicAdd(&s_off[e], 1);
+            gather_tok[dst] = tid / top_k;
+            gather_wt[dst]  = topk_weights[tid];
+            if (tok_to_slot != nullptr) tok_to_slot[tid] = dst;
+        } else if (tok_to_slot != nullptr) {
+            tok_to_slot[tid] = -1;
+        }
     }
 }
 
@@ -4727,7 +4737,7 @@ __global__ void fitq_moe_w1_a8_imma_kernel(
 // Unified W2 IMMA kernel: NM=1 (CHUNK_M=8 decode) with CTA-level SPLIT_K (blockIdx.z) + 3-stage evict_first!
 // Because WHT-128 + sign_out + s_row + wt + atomicAdd are 100% linear (and fq3p5 has zero centre bias!),
 // splitting K across blockIdx.z (e.g. gridDim.z=2) eliminates W2 wave quantization with ZERO extra buffer!
-template <int NM>
+template <int NM, bool NOATOMIC = false>
 __global__ void fitq_moe_w2_a8_imma_kernel(
     const uint32_t* __restrict__ inter_q,        // [total_slots, H/4]
     const float* __restrict__ inter_sc,          // [total_slots, H/128]
@@ -4738,8 +4748,9 @@ __global__ void fitq_moe_w2_a8_imma_kernel(
     const uint32_t* __restrict__ w2_streams,     // [E, L/16, H/16, 28]
     const float* __restrict__ w2_srow,           // [E, L]
     const uint32_t* __restrict__ w2_sign_out,    // [E, L/32]
-    float* __restrict__ out_accum_f32,           // [T, L]
-    int H, int L)
+    float* __restrict__ out_accum_f32,           // [T, L] or [SK_NUM, total_slots, L] when NOATOMIC
+    int H, int L,
+    int total_slots = 0)
 {
     const int ch_idx = blockIdx.y;
     if (ch_idx >= d_num_chunks[0]) return;
@@ -4869,14 +4880,56 @@ __global__ void fitq_moe_w2_a8_imma_kernel(
         float v0 = z4.x, v1 = z4.y, v2 = z4.z, v3 = z4.w;
         wht128_warp(v0, v1, v2, v3);
         apply_signs4(v0, v1, v2, v3, sw_w2_out, bit0);
-        int tok = gather_tok[start + m];
-        float wt = gather_wt[start + m];
-        float* dst = out_accum_f32 + static_cast<int64_t>(tok) * L + (blk << 7) + idx;
-        atomicAdd(dst + 0, v0 * wt);
-        atomicAdd(dst + 1, v1 * wt);
-        atomicAdd(dst + 2, v2 * wt);
-        atomicAdd(dst + 3, v3 * wt);
+        if constexpr (NOATOMIC) {
+            const int sl = start + m;
+            float wt = gather_wt[sl];
+            float4* dst = reinterpret_cast<float4*>(
+                out_accum_f32 + (static_cast<int64_t>(sk_id) * total_slots + sl) * L + (blk << 7) + idx);
+            *dst = make_float4(v0 * wt, v1 * wt, v2 * wt, v3 * wt);
+        } else {
+            int tok = gather_tok[start + m];
+            float wt = gather_wt[start + m];
+            float* dst = out_accum_f32 + static_cast<int64_t>(tok) * L + (blk << 7) + idx;
+            atomicAdd(dst + 0, v0 * wt);
+            atomicAdd(dst + 1, v1 * wt);
+            atomicAdd(dst + 2, v2 * wt);
+            atomicAdd(dst + 3, v3 * wt);
+        }
     }
+}
+
+// Deterministic no-atomic decode MoE W2 slot reducer:
+// Sums per-slot W2 partials across top_k=10 and split-K slices in fixed (k, sk) order with zero SMEM.
+template <int SK_NUM>
+__global__ void fitq_moe_reduce_slots_f32_kernel(
+    const float* __restrict__ slot_partial,      // [SK_NUM, total_slots, L]
+    const int32_t* __restrict__ tok_to_slot,     // [total_slots]
+    float* __restrict__ out_accum_f32,           // [T, L]
+    int total_slots, int L)
+{
+    const int blk = blockIdx.x;                  // 0 .. L/128 - 1
+    const int t   = blockIdx.y;                  // 0 .. T - 1
+    const int lane = threadIdx.x;                // 0 .. 31
+    const int l4 = ((blk << 7) >> 2) + lane;
+    const int l4_stride = L >> 2;
+    const int64_t sk_stride = static_cast<int64_t>(total_slots) * l4_stride;
+    const float4* sp4 = reinterpret_cast<const float4*>(slot_partial);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int my_sl = (lane < 10) ? tok_to_slot[t * 10 + lane] : -1;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        const int sl = __shfl_sync(0xffffffffu, my_sl, k);
+        if (sl < 0) continue;
+        #pragma unroll
+        for (int sk = 0; sk < SK_NUM; ++sk) {
+            float4 v = sp4[static_cast<int64_t>(sk) * sk_stride + static_cast<int64_t>(sl) * l4_stride + l4];
+            acc.x += v.x;
+            acc.y += v.y;
+            acc.z += v.z;
+            acc.w += v.w;
+        }
+    }
+    reinterpret_cast<float4*>(out_accum_f32)[static_cast<int64_t>(t) * l4_stride + l4] = acc;
 }
 
 __global__ void fitq_f32_to_bf16_kernel(
@@ -9145,6 +9198,9 @@ void set_fitq_moe_m64_ldsm_override(int w1_mode, int w2_mode) {
     g_fitq_moe_m64_w1_ldsm_ovr = w1_mode;
     g_fitq_moe_m64_w2_ldsm_ovr = w2_mode;
 }
+void set_fitq_moe_w2_noatomic_override(int mode) {
+    g_fitq_moe_w2_noatomic_ovr = mode;
+}
 
 void launch_moe_fitq2_reduce_og10(
     const void* o_grouped_scratch,
@@ -9213,11 +9269,29 @@ void launch_moe_fitq2_latent(
     const bool use_chunk32 = (T > 16);
 
     if (!use_chunk32) {
-        // Single-CTA 256-thread fused histogram + parallel scan + chunking + scatter + out_accum_f32 zeroing!
+        static const bool env_moe_w2_noatomic = []() {
+            const char* e = std::getenv("NC_FITQ2_MOE_W2_NOATOMIC");
+            return e ? (std::atoi(e) != 0) : false;
+        }();
+        const int sk_num = (H >= 2048 && T <= 6) ? 2 : 1;
+        const size_t slot_partial_bytes = static_cast<size_t>(sk_num) * total_slots * L * sizeof(float);
+        const bool want_noatomic = (g_fitq_moe_w2_noatomic_ovr >= 0)
+            ? (g_fitq_moe_w2_noatomic_ovr != 0)
+            : env_moe_w2_noatomic;
+        const bool use_noatomic = want_noatomic && (total_slots <= 160) && ((L & 127) == 0) &&
+                                  (slot_partial_bytes <= (1ULL << 20));
+        // Alias inside stream-private ws.xrot_bf16 (unused for T <= 16): [0, 1 MiB) slot_partial, [1 MiB, +640 B) tok_to_slot
+        float*   slot_partial = use_noatomic ? reinterpret_cast<float*>(ws.xrot_bf16) : nullptr;
+        int32_t* tok_to_slot  = use_noatomic
+            ? reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(ws.xrot_bf16) + (1ULL << 20))
+            : nullptr;
+
+        // Single-CTA 256-thread fused histogram + parallel scan + chunking + scatter (+ optional out_accum_f32 zeroing)
         fitq_moe_group_decode_fused_kernel<<<1, 256, 0, stream>>>(
             topk_ids, topk_weights, gather_idx_scratch, gather_wt_scratch,
             ws.d_chunks, ws.d_num_chunks, out_accum_f32,
-            total_slots, TOP_K, experts.num_experts, T * L);
+            total_slots, TOP_K, experts.num_experts, T * L,
+            tok_to_slot, use_noatomic ? 1 : 0);
 
         // Upper bound on deduplicated active chunks for T <= 16: at most total_slots (e.g. 40 for T=4)
         const int max_chunks = std::min(FITQ_MOE_MAX_CHUNKS, total_slots);
@@ -9228,12 +9302,28 @@ void launch_moe_fitq2_latent(
             experts.fitq_w1_sign_out, experts.fitq_w2_sign_in,
             inter_i8, ws.d_inter_scale, H, L, clamp_scale);
 
-        dim3 g_w2(L >> 7, max_chunks, (H >= 2048 && T <= 6) ? 2 : 1);
-        fitq_moe_w2_a8_imma_kernel<1><<<g_w2, 256, 0, stream>>>(
-            inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
-            gather_idx_scratch, gather_wt_scratch,
-            experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
-            out_accum_f32, H, L);
+        dim3 g_w2(L >> 7, max_chunks, sk_num);
+        if (use_noatomic) {
+            fitq_moe_w2_a8_imma_kernel<1, true><<<g_w2, 256, 0, stream>>>(
+                inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
+                gather_idx_scratch, gather_wt_scratch,
+                experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                slot_partial, H, L, total_slots);
+            dim3 g_red(L >> 7, T);
+            if (sk_num == 2) {
+                fitq_moe_reduce_slots_f32_kernel<2><<<g_red, 32, 0, stream>>>(
+                    slot_partial, tok_to_slot, out_accum_f32, total_slots, L);
+            } else {
+                fitq_moe_reduce_slots_f32_kernel<1><<<g_red, 32, 0, stream>>>(
+                    slot_partial, tok_to_slot, out_accum_f32, total_slots, L);
+            }
+        } else {
+            fitq_moe_w2_a8_imma_kernel<1, false><<<g_w2, 256, 0, stream>>>(
+                inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
+                gather_idx_scratch, gather_wt_scratch,
+                experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                out_accum_f32, H, L, total_slots);
+        }
     } else {
         static const bool env_moe_k128 = []() {
             const char* e = std::getenv("NC_FITQ2_MOE_K128");

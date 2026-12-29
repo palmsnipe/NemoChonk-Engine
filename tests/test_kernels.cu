@@ -13671,6 +13671,272 @@ static void test_fitq2_round27_kernels(cudaStream_t stream) {
                static_cast<double>(total_bit_diffs), "bit_diffs");
 }
 
+static void test_fitq2_moe_w2_noatomic(cudaStream_t stream) {
+    std::mt19937 rng(62001);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    const int E = 32, L = 1536;
+    const int T_LIST[] = {1, 2, 4, 6, 7, 8, 16};
+    const int H_LIST[] = {1792, 3584};
+    constexpr int TOP_K = 10;
+    constexpr int T_MAX = 16;
+    constexpr int SLOTS_MAX = T_MAX * TOP_K;
+
+    auto fill_rand_u32 = [&](void* dp, size_t n) {
+        std::vector<uint32_t> h(n);
+        for (auto& v : h) v = rng();
+        NC_CUDA_CHECK(cudaMemcpy(dp, h.data(), n * 4, cudaMemcpyHostToDevice));
+    };
+    auto fill_rand_f32 = [&](float* dp, size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> ud(lo, hi);
+        std::vector<float> h(n);
+        for (auto& v : h) v = ud(rng);
+        NC_CUDA_CHECK(cudaMemcpy(dp, h.data(), n * 4, cudaMemcpyHostToDevice));
+    };
+
+    std::vector<__nv_bfloat16> h_x(static_cast<size_t>(T_MAX) * L);
+    for (auto& v : h_x) v = __float2bfloat16(nd(rng));
+
+    std::vector<int32_t> h_ids(SLOTS_MAX);
+    std::vector<float> h_wts(SLOTS_MAX);
+    auto gen_routing = [&](uint32_t seed, bool dup_stress, bool zero_wt, bool oor_exp) {
+        std::mt19937 rr(seed);
+        for (int t = 0; t < T_MAX; ++t) {
+            if (dup_stress && t == 0) {
+                for (int k = 0; k < TOP_K; ++k) {
+                    if (oor_exp && k == 8)      h_ids[t * TOP_K + k] = -1;
+                    else if (oor_exp && k == 9) h_ids[t * TOP_K + k] = E;
+                    else                        h_ids[t * TOP_K + k] = 0;
+                    h_wts[t * TOP_K + k] = zero_wt ? 0.0f : (0.05f + 0.01f * k);
+                }
+            } else {
+                std::vector<int> perm(E);
+                for (int e = 0; e < E; ++e) perm[e] = e;
+                std::shuffle(perm.begin(), perm.end(), rr);
+                for (int k = 0; k < TOP_K; ++k) {
+                    h_ids[t * TOP_K + k] = perm[k];
+                    h_wts[t * TOP_K + k] = zero_wt ? 0.0f : (0.04f + 0.02f * k);
+                }
+            }
+        }
+    };
+
+    __nv_bfloat16 *dx = nullptr, *dinter = nullptr, *dout_off = nullptr, *dout_on = nullptr;
+    float *dacc_off = nullptr, *dacc_on = nullptr, *dwts = nullptr, *dgw = nullptr;
+    int32_t *dids = nullptr, *dgi = nullptr;
+    uint8_t* dflush = nullptr;
+    constexpr size_t FLUSH_BYTES = 64ULL << 20;
+    NC_CUDA_CHECK(cudaMalloc(&dx,       h_x.size() * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dids,     SLOTS_MAX * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dwts,     SLOTS_MAX * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dinter,   static_cast<size_t>(SLOTS_MAX) * 3584 * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dacc_off, static_cast<size_t>(T_MAX) * L * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dacc_on,  static_cast<size_t>(T_MAX) * L * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dout_off, static_cast<size_t>(T_MAX) * L * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dout_on,  static_cast<size_t>(T_MAX) * L * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dgi,      SLOTS_MAX * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dgw,      SLOTS_MAX * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dflush,   FLUSH_BYTES));
+    NC_CUDA_CHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+
+    bool all_ok = true;
+    int repeat_diffs = 0;
+    int graph_diffs = 0;
+    int nan_count = 0;
+    double max_abs_diff = 0.0;
+
+    for (int H : H_LIST) {
+        const size_t w1_swords = static_cast<size_t>(E) * (H >> 7) * (L >> 7) * 512ULL * 7ULL;
+        const size_t w2_swords = static_cast<size_t>(E) * (L >> 7) * (H >> 7) * 512ULL * 7ULL;
+        MoeRoutedWeights exp{};
+        exp.is_fitq2    = true;
+        exp.num_experts = E;
+        exp.hidden_dim  = H;
+        exp.latent_dim  = L;
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_streams,  w1_swords * 4));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_streams,  w2_swords * 4));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_srow,     static_cast<size_t>(E) * H * 4));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_srow,     static_cast<size_t>(E) * L * 4));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_sign_in,  static_cast<size_t>(L >> 5) * 4));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_sign_out, static_cast<size_t>(E) * (H >> 5) * 4));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_sign_in,  static_cast<size_t>(E) * (H >> 5) * 4));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_sign_out, static_cast<size_t>(E) * (L >> 5) * 4));
+        fill_rand_u32(const_cast<uint32_t*>(exp.fitq_w1_streams),  w1_swords);
+        fill_rand_u32(const_cast<uint32_t*>(exp.fitq_w2_streams),  w2_swords);
+        fill_rand_f32(const_cast<float*>(exp.fitq_w1_srow), static_cast<size_t>(E) * H, 0.002f, 0.01f);
+        fill_rand_f32(const_cast<float*>(exp.fitq_w2_srow), static_cast<size_t>(E) * L, 0.002f, 0.01f);
+        fill_rand_u32(const_cast<uint32_t*>(exp.fitq_w1_sign_in),  static_cast<size_t>(L >> 5));
+        fill_rand_u32(const_cast<uint32_t*>(exp.fitq_w1_sign_out), static_cast<size_t>(E) * (H >> 5));
+        fill_rand_u32(const_cast<uint32_t*>(exp.fitq_w2_sign_in),  static_cast<size_t>(E) * (H >> 5));
+        fill_rand_u32(const_cast<uint32_t*>(exp.fitq_w2_sign_out), static_cast<size_t>(E) * (L >> 5));
+
+        for (int T : T_LIST) {
+            const size_t n_out = static_cast<size_t>(T) * L;
+            std::vector<float> h_off(n_out), h_on0(n_out), h_on(n_out);
+            std::vector<uint32_t> b_on0(n_out), b_on(n_out);
+            std::vector<__nv_bfloat16> h_boff(n_out), h_bon(n_out);
+
+            for (bool skip_bf16 : {false, true}) {
+                // Normal + duplicate + zero_wt + OOR expert cases
+                for (int mode = 0; mode < 4; ++mode) {
+                    if (mode == 0) gen_routing(62000u + T * 13u + H, false, false, false);
+                    if (mode == 1) gen_routing(62100u + T * 13u + H, true,  false, false);
+                    if (mode == 2) gen_routing(62200u + T * 13u + H, true,  true,  false);
+                    if (mode == 3) gen_routing(62300u + T * 13u + H, true,  false, true);
+                    NC_CUDA_CHECK(cudaMemcpyAsync(dids, h_ids.data(), static_cast<size_t>(T) * TOP_K * 4, cudaMemcpyHostToDevice, stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(dwts, h_wts.data(), static_cast<size_t>(T) * TOP_K * 4, cudaMemcpyHostToDevice, stream));
+
+                    // Poison out_accum_f32 and out_latent with NaN pattern (0xFF bytes)
+                    NC_CUDA_CHECK(cudaMemsetAsync(dacc_off, 0xFF, n_out * 4, stream));
+                    NC_CUDA_CHECK(cudaMemsetAsync(dout_off, 0xFF, n_out * 2, stream));
+                    set_fitq_moe_w2_noatomic_override(0);
+                    launch_moe_mxfp4_latent(dx, dids, dwts, exp, dinter, dacc_off, dout_off, T, 4.0f, stream,
+                                            nullptr, 0, nullptr, nullptr, dgi, dgw, skip_bf16, nullptr);
+                    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    NC_CUDA_CHECK(cudaMemcpy(h_off.data(), dacc_off, n_out * 4, cudaMemcpyDeviceToHost));
+                    if (!skip_bf16) NC_CUDA_CHECK(cudaMemcpy(h_boff.data(), dout_off, n_out * 2, cudaMemcpyDeviceToHost));
+
+                    const int reps = (mode == 0) ? 10 : 1;
+                    for (int rep = 0; rep < reps; ++rep) {
+                        NC_CUDA_CHECK(cudaMemsetAsync(dacc_on, 0xFF, n_out * 4, stream));
+                        NC_CUDA_CHECK(cudaMemsetAsync(dout_on, 0xFF, n_out * 2, stream));
+                        set_fitq_moe_w2_noatomic_override(1);
+                        launch_moe_mxfp4_latent(dx, dids, dwts, exp, dinter, dacc_on, dout_on, T, 4.0f, stream,
+                                                nullptr, 0, nullptr, nullptr, dgi, dgw, skip_bf16, nullptr);
+                        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                        NC_CUDA_CHECK(cudaMemcpy(h_on.data(), dacc_on, n_out * 4, cudaMemcpyDeviceToHost));
+                        if (rep == 0) {
+                            h_on0 = h_on;
+                            std::memcpy(b_on0.data(), h_on0.data(), n_out * 4);
+                        } else {
+                            std::memcpy(b_on.data(), h_on.data(), n_out * 4);
+                            for (size_t i = 0; i < n_out; ++i) {
+                                if (b_on[i] != b_on0[i]) ++repeat_diffs;
+                            }
+                        }
+                        if (!skip_bf16) {
+                            NC_CUDA_CHECK(cudaMemcpy(h_bon.data(), dout_on, n_out * 2, cudaMemcpyDeviceToHost));
+                            for (size_t i = 0; i < n_out; ++i) {
+                                if (!std::isfinite(__bfloat162float(h_bon[i]))) ++nan_count;
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < n_out; ++i) {
+                        if (!std::isfinite(h_on0[i])) ++nan_count;
+                        // IEEE-754: != 0.0f accepts -0.0f from v * 0.0f.
+                        if (mode == 2 && h_on0[i] != 0.0f) all_ok = false;
+                        double d = std::fabs(static_cast<double>(h_on0[i]) - static_cast<double>(h_off[i]));
+                        if (d > max_abs_diff) max_abs_diff = d;
+                    }
+                }
+            }
+        }
+
+        // CUDA graph capture + replay across 3 distinct topk updates (H=3584, T=6)
+        if (H == 3584) {
+            constexpr int T_G = 6;
+            const size_t n_out = static_cast<size_t>(T_G) * L;
+            std::vector<float> h_eager(n_out), h_graph(n_out);
+            std::vector<uint32_t> b_eager(n_out), b_graph(n_out);
+            set_fitq_moe_w2_noatomic_override(1);
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            gen_routing(77001u, false, false, false);
+            NC_CUDA_CHECK(cudaMemcpyAsync(dids, h_ids.data(), static_cast<size_t>(T_G) * TOP_K * 4, cudaMemcpyHostToDevice, stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(dwts, h_wts.data(), static_cast<size_t>(T_G) * TOP_K * 4, cudaMemcpyHostToDevice, stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            launch_moe_mxfp4_latent(dx, dids, dwts, exp, dinter, dacc_on, dout_on, T_G, 4.0f, stream,
+                                    nullptr, 0, nullptr, nullptr, dgi, dgw, true, nullptr);
+            NC_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+            for (uint32_t u = 0; u < 3; ++u) {
+                gen_routing(77100u + u * 97u, u == 2, false, false);
+                NC_CUDA_CHECK(cudaMemcpyAsync(dids, h_ids.data(), static_cast<size_t>(T_G) * TOP_K * 4, cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(dwts, h_wts.data(), static_cast<size_t>(T_G) * TOP_K * 4, cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemsetAsync(dacc_on, 0xFF, n_out * 4, stream));
+                NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                NC_CUDA_CHECK(cudaMemcpy(h_graph.data(), dacc_on, n_out * 4, cudaMemcpyDeviceToHost));
+
+                NC_CUDA_CHECK(cudaMemsetAsync(dacc_off, 0xFF, n_out * 4, stream));
+                launch_moe_mxfp4_latent(dx, dids, dwts, exp, dinter, dacc_off, dout_off, T_G, 4.0f, stream,
+                                        nullptr, 0, nullptr, nullptr, dgi, dgw, true, nullptr);
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                NC_CUDA_CHECK(cudaMemcpy(h_eager.data(), dacc_off, n_out * 4, cudaMemcpyDeviceToHost));
+
+                std::memcpy(b_graph.data(), h_graph.data(), n_out * 4);
+                std::memcpy(b_eager.data(), h_eager.data(), n_out * 4);
+                for (size_t i = 0; i < n_out; ++i) {
+                    if (b_graph[i] != b_eager[i]) ++graph_diffs;
+                }
+            }
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+
+            // Cold-L2 ON vs OFF timing microbench (H_local=3584, L=1536)
+            std::printf("  [62A microbench] H_local=%d, L=%d, E=%d, cold-L2 (64 MiB memset):\n", H, L, E);
+            cudaEvent_t ev0, ev1;
+            NC_CUDA_CHECK(cudaEventCreate(&ev0));
+            NC_CUDA_CHECK(cudaEventCreate(&ev1));
+            for (int T : {1, 2, 4, 6, 8, 16}) {
+                gen_routing(88000u + T * 17u, false, false, false);
+                NC_CUDA_CHECK(cudaMemcpy(dids, h_ids.data(), static_cast<size_t>(T) * TOP_K * 4, cudaMemcpyHostToDevice));
+                NC_CUDA_CHECK(cudaMemcpy(dwts, h_wts.data(), static_cast<size_t>(T) * TOP_K * 4, cudaMemcpyHostToDevice));
+                float ms_off = 0.0f, ms_on = 0.0f;
+                for (int on = 0; on < 2; ++on) {
+                    set_fitq_moe_w2_noatomic_override(on);
+                    for (int w = 0; w < 3; ++w) {
+                        launch_moe_mxfp4_latent(dx, dids, dwts, exp, dinter, dacc_on, dout_on, T, 4.0f, stream,
+                                                nullptr, 0, nullptr, nullptr, dgi, dgw, true, nullptr);
+                    }
+                    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    constexpr int ITERS = 20;
+                    float sum_ms = 0.0f;
+                    for (int it = 0; it < ITERS; ++it) {
+                        NC_CUDA_CHECK(cudaMemsetAsync(dflush, it & 255, FLUSH_BYTES, stream));
+                        NC_CUDA_CHECK(cudaEventRecord(ev0, stream));
+                        launch_moe_mxfp4_latent(dx, dids, dwts, exp, dinter, dacc_on, dout_on, T, 4.0f, stream,
+                                                nullptr, 0, nullptr, nullptr, dgi, dgw, true, nullptr);
+                        NC_CUDA_CHECK(cudaEventRecord(ev1, stream));
+                        NC_CUDA_CHECK(cudaEventSynchronize(ev1));
+                        float dt = 0.0f;
+                        NC_CUDA_CHECK(cudaEventElapsedTime(&dt, ev0, ev1));
+                        sum_ms += dt;
+                    }
+                    if (on == 0) ms_off = sum_ms / ITERS;
+                    else         ms_on  = sum_ms / ITERS;
+                }
+                std::printf("    T=%2d: OFF=%.4f ms  ON=%.4f ms  delta=%+.4f ms (%+.1f%%)\n",
+                            T, ms_off, ms_on, ms_on - ms_off, 100.0f * (ms_on - ms_off) / ms_off);
+            }
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+        }
+
+        cudaFree(const_cast<uint32_t*>(exp.fitq_w1_streams));
+        cudaFree(const_cast<uint32_t*>(exp.fitq_w2_streams));
+        cudaFree(const_cast<float*>(exp.fitq_w1_srow));
+        cudaFree(const_cast<float*>(exp.fitq_w2_srow));
+        cudaFree(const_cast<uint32_t*>(exp.fitq_w1_sign_in));
+        cudaFree(const_cast<uint32_t*>(exp.fitq_w1_sign_out));
+        cudaFree(const_cast<uint32_t*>(exp.fitq_w2_sign_in));
+        cudaFree(const_cast<uint32_t*>(exp.fitq_w2_sign_out));
+    }
+    set_fitq_moe_w2_noatomic_override(-1);
+
+    cudaFree(dx); cudaFree(dids); cudaFree(dwts); cudaFree(dinter);
+    cudaFree(dacc_off); cudaFree(dacc_on); cudaFree(dout_off); cudaFree(dout_on);
+    cudaFree(dgi); cudaFree(dgw); cudaFree(dflush);
+
+    const bool ok = all_ok && repeat_diffs == 0 && graph_diffs == 0 && nan_count == 0 && max_abs_diff < 5e-4;
+    check_pass("62A: FITQ2 decode MoE W2 no-atomic slot partial (10x bitwise, NaN/dup/OOR, graph replay, OFF parity)",
+               ok, max_abs_diff, "max_abs_diff");
+}
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -13769,6 +14035,7 @@ int main(int argc, char** argv) {
     test_fitq2_round25_kernels(stream);
     test_fitq2_round26_kernels(stream);
     test_fitq2_round27_kernels(stream);
+    test_fitq2_moe_w2_noatomic(stream);
     }
 
     cublasLtDestroy(lt);
