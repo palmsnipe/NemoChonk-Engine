@@ -1028,7 +1028,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         return def;
     };
     shard_spec_ = kv_split_ && env_bool("NC_SHARD_SPEC", false);
-    if (kv_split_) std::printf("[shard] paired verify=%d\n", int(shard_spec_));
+    shard_pair_single_ = kv_split_ && env_bool("NC_SHARD_PAIR_SINGLE", false);
+    if (kv_split_) std::printf("[shard] paired verify=%d single=%d\n",
+                               int(shard_spec_), int(shard_pair_single_));
     shard_mirror_ = kv_split_ && env_bool("NC_SHARD_MIRROR", false);
     shard_mirror_sp_ = shard_mirror_ && env_bool("NC_SHARD_MIRROR_SP", false);
     if (kv_split_) std::printf("[shard] temporary KV mirror=%d\n", int(shard_mirror_));
@@ -1821,7 +1823,11 @@ void NemoChonkEngine::verify_attention(int layer, int rows, int qkv_dim, int q_d
 {
     // Keep split-K for long histories. For short graphs stage peer queries in
     // the unused tail of the prefill output buffer, never over a live tensor.
-    if (shard_spec_ && !long_ctx && heads == 16 && qkv_dim == 4608 && q_dim == 4096 &&
+    // Select by graph shape on both ranks, never by local queue occupancy.
+    // Single-lane pairing leaves MTP checkpoint placement and all multi-lane
+    // graphs alone. The paired kernel preserves per-head reduction order.
+    const bool paired = shard_spec_ || (shard_pair_single_ && lanes == 1);
+    if (paired && !long_ctx && heads == 16 && qkv_dim == 4608 && q_dim == 4096 &&
         rows <= 32 && rows * (q_dim + qkv_dim) <= weights_.rt.max_batch_tokens * q_dim &&
         tp_.rdma_dev().cap >= 8192) {
         const int owner = layer & 1;
@@ -12151,7 +12157,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const char* v = std::getenv("NC_SHARD_PACK");
         return v && std::atoi(v) != 0;
     }();
-    if (kv_split_) std::printf("[shard] packed direct=%d\n", int(pack_direct));
+    const bool short_final_round = kv_split_ && [] {
+        const char* v = std::getenv("NC_SHARD_TAIL");
+        return v && std::atoi(v) == 1;
+    }();
+    if (kv_split_) std::printf("[shard] packed direct=%d short final round=%d\n",
+                               int(pack_direct), int(short_final_round));
     const int max_mtp_k = std::min(is_flash_tp_srv ? 4 : 3, std::max(0, weights_.rt.mtp_steps));
     std::vector<std::unique_ptr<ActiveSession>> active(num_slots);
     uint64_t lru_clock = 1;
@@ -13541,6 +13552,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (pos < sess.stable_prompt_end && pos + cur_len >= sess.stable_prompt_end) {
                 cur_len = sess.stable_prompt_end - pos;
                 next_chunk_is_last = true;
+            }
+
+            // Repartition only comparable, text-only requests in the same
+            // final round. No barrier, timer or deferred first-token emission.
+            if (short_final_round && cnt_decoding == 0 && cnt_active > 1 &&
+                sess.req.images.empty() && sess.forced_ckpt_pos <= pos) {
+                const auto end_of = [](const ActiveSession& a) {
+                    return a.stable_prompt_end > a.prefill_pos ? a.stable_prompt_end
+                        : static_cast<int>(a.req.prompt_ids.size());
+                };
+                for (int i = 0; i < num_slots; ++i) {
+                    if (i == pf_slot || !active[i]) continue;
+                    const auto& peer = *active[i];
+                    if (peer.prefill_done || !peer.req.images.empty() ||
+                        peer.forced_ckpt_pos > peer.prefill_pos) continue;
+                    const int shorter = prefill_tail_split(pos, cur_len, end_of(sess),
+                                                           end_of(peer), peer.prefill_pos, chunk_sz);
+                    if (shorter == cur_len) continue;
+                    cur_len = shorter;
+                    // Preserve the existing direct-answer boundary without
+                    // consuming a second global checkpoint for this extra cut.
+                    next_chunk_is_last = sess.stable_prompt_end == 0;
+                    break;
+                }
             }
 
             if (cur_len > 0) {

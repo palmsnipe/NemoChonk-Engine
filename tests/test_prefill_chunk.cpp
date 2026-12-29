@@ -203,7 +203,30 @@ static void test_random_prompts() {
     }
 }
 
+static void test_prefill_tail_split() {
+    using nc::prefill_tail_split;
+    constexpr int batch = 12288;
+    // Final rounds of similar independent prompts can each have a different
+    // remainder, including an exactly aligned end and a peer already split.
+    for (int pos : {batch, 5 * batch, 10 * batch, 85 * batch}) {
+        for (int rows = 1536; rows <= batch && pos + rows <= (1 << 20); ++rows) {
+            const int end = pos + rows;
+            int n = prefill_tail_split(pos, rows, end, end, pos, batch);
+            assert(n > 0 && n < rows && n % 256 == 0 && rows - n <= 256);
+            assert(prefill_tail_split(pos, rows, end, end, pos + n, batch) == n);
+            assert(prefill_tail_split(pos + n, rows - n, end, end, pos, batch) == rows - n);
+            assert(prefill_tail_split(pos, rows, end + 2, end, pos, batch) == rows);
+            assert(prefill_tail_split(pos, rows, end, end, end, batch) == rows);
+            assert(prefill_tail_split(pos, rows, end, end + 513, pos, batch) == rows);
+            assert(prefill_tail_split(pos, rows, end, end, pos - batch, batch) == rows);
+        }
+    }
+    assert(prefill_tail_split(0, 4096, 4096, 4096, 0, batch) == 4096);
+    assert(prefill_tail_split(8193, 3000, 11193, 11193, 8193, batch) == 3000);
+}
+
 int main() {
+    test_prefill_tail_split();
     constexpr size_t page = 256 * (528 + 132);
     constexpr size_t bytes = 64u << 20;
     assert(nc::mirror_fits(0, 8192, bytes, page));

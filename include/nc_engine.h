@@ -448,6 +448,7 @@ private:
     bool shard_mirror_ = false;
     bool shard_mirror_sp_ = false;
     bool shard_spec_ = false;
+    bool shard_pair_single_ = false;
     void verify_attention(int layer, int rows, int qkv_dim, int q_dim,
                           const SmqaLaneBatch* batch, int lanes, int max_rows,
                           int topk, bool long_ctx, int heads);

@@ -21,6 +21,19 @@ inline bool mirror_fits(int pos, int rows, size_t capacity_bytes, size_t bytes_p
            (end + PREFILL_PAGE_TOKENS - 1) / PREFILL_PAGE_TOKENS <= capacity_bytes / bytes_per_page;
 }
 
+// A shared last round of full batches can serialize seconds of prompt work
+// between streams. Leave one partial page for the next round. Never shorten
+// a lone request or change an existing checkpoint or mixed-decode budget.
+inline int prefill_tail_split(int pos, int rows, int end, int peer_end,
+                              int peer_pos, int batch) {
+    constexpr int page = PREFILL_PAGE_TOKENS;
+    if (pos < 0 || pos % page || rows < 6 * page || pos + rows != end ||
+        end < 8192 || peer_end < end - 2 * page || peer_end > end + 2 * page ||
+        peer_end <= peer_pos || peer_end - peer_pos > batch)
+        return rows;
+    return ((end - 1) / page) * page - pos;
+}
+
 // Prompt position right after the last [INST], where prefill splits to publish an exact turn-boundary
 // checkpoint. Returns -1 if there is none, or if it adds less than one KV page over the cached prefix.
 inline int turn_checkpoint_pos(const std::vector<int>& prompt_ids, int cached_len) {
