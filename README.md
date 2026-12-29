@@ -473,6 +473,8 @@ show its work in the answer or lose accuracy. The server keeps any generated
 reasoning visible to the client. Previously, `"none"` fell back to high,
 including for clients that send it automatically on background requests.
 
+See the [paired direct-answer tests and two-Spark benchmarks](benchmarks/flash-tp2/pr60/direct/).
+
 ### Caching direct answers
 
 Rebuild the engine and restart both services to reuse the part of a direct
