@@ -500,6 +500,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     const char* compact_env = std::getenv("NC_SHARD_COMPACT");
     const bool compact = kv_split_ && fitq2_tp2_alias && fitq2_tp4_og10 &&
                          compact_env && std::atoi(compact_env) == 1;
+    if (kv_split_ && B == 12288 && !compact)
+        throw std::runtime_error("12K sharded prefill requires compact scratch and FITQ2 aliasing");
     const size_t peer_bytes = size_t(B) * smqa_q_d * sizeof(__nv_bfloat16);
     if (kv_split_ && !compact) peer_attention_ = static_cast<__nv_bfloat16*>(alloc(peer_bytes));
     const int idx_q_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : B;
@@ -958,7 +960,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
 
         if (kv_split_) {
             const bool valid = (actual_pages==12288 && rt.max_batch_tokens<=16384) ||
-                               (actual_pages==16384 && rt.max_batch_tokens<=8192);
+                               (actual_pages==16384 && rt.max_batch_tokens<=8192) ||
+                               (actual_pages==16384 && rt.max_batch_tokens==12288 &&
+                                std::getenv("NC_SHARD_COMPACT") &&
+                                std::atoi(std::getenv("NC_SHARD_COMPACT"))==1);
             AtticKV::require(valid,"tested pool and workspace bounds");
             std::printf("[shard] rank=%d local layers=%d pages=%d max_batch=%d\n",
                         tp_.rank(),n_smqa_tot,actual_pages,rt.max_batch_tokens);
