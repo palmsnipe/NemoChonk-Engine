@@ -2,6 +2,8 @@
 
 Two headless NVIDIA GB10 Sparks, NemoChonk Flash 422B A24B Preview FITQ2 at 3.5 bpw. Every build used four slots, 1,048,576 tokens per session, 4,194,304 pooled tokens, rank-1 Pixtral vision, 2,044 MiB of spark-attic per GPU, a 117 GiB startup check, a 5 GiB engine reserve and a 5 GiB sustained / 2 GiB emergency watchdog per host.
 
+The [follow-up measurements](followup/) compare profile C with a shorter final prefill round and single-lane verification changes.
+
 ## Results at four simultaneous requests
 
 Cold prefill is aggregate input tokens/s. The last two columns give median time to first content across the four requests. Each entry is one batch. See [all widths and TTFT](throughput.csv) and [request hashes](input-hashes.csv). The input lengths and hashes agree across all four builds.

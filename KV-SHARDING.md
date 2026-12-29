@@ -41,6 +41,13 @@ Apply these switches to the guarded 4M configuration above. All three are off by
 * `NC_SHARD_MIRROR_SP=1` also splits sparse index scoring across both GPUs when the prefix is mirrored and the sequence-parallel indexer is eligible. It needs the first switch.
 * `NC_SHARD_COMPACT=1` reuses the grouped expert output region for peer and score scratch. The first 32 rows of expert output remain separate for overlapped decode and verification. This switch requires compatible FITQ2 scratch aliases for `MAX_BATCH=12288`. The launcher and engine reject a 16,384-row batch with the 4M pool.
 
+Two independent opt-in switches address stream timing on the 12K profile. Both default to zero.
+
+* `NC_SHARD_TAIL=1` gives comparable long text prompts a short final round. The scheduler handles up to one page per request in that round. The starts cluster closer together, at the cost of later first content on the earliest stream. This leaves the mixed-decode, vision and single-request paths alone.
+* `NC_SHARD_PAIR_SINGLE=1` uses the paired attention kernel when a short verification or drafting graph has just one lane. Keep `NC_SHARD_SPEC=0` to retain the original multi-lane and checkpoint behavior. Both ranks choose the same path from the graph shape.
+
+See the [timing and decode comparison](benchmarks/flash-tp2/v0.3.0/followup/).
+
 Changing the prefill batch affects transient memory and scheduling. Keep all checks and both external watchdogs in place. See the [two-Spark comparison](benchmarks/flash-tp2/v0.3.0/) before selecting a profile.
 
 ## Validation

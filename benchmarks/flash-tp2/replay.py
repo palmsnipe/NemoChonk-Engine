@@ -115,15 +115,43 @@ def request(base, model, barrier, item):
     if body["max_tokens"] == 400 and end - last > 1:
         raise RuntimeError(f"Silent stream tail of {end - last:.3f}s for {signature}")
     return dict(start=start, first=first, end=end, sha=signature, output=usage["completion_tokens"],
+                output_digest=hashlib.sha256("".join(text).encode()).hexdigest()[:16],
                 prompt=usage["prompt_tokens"], hits=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
 
 
-def run(base, model, kind, width, trial, extended=False):
-    def health():
-        with urllib.request.urlopen(base + "/health", timeout=10) as response:
-            return json.load(response)
+def health(base):
+    with urllib.request.urlopen(base + "/health", timeout=10) as response:
+        return json.load(response)
 
-    before = health()
+
+def single_stream(base, model):
+    """Measure draft acceptance separately for cold, warm and greedy runs."""
+    for index, trial in enumerate((0, 1, 2, 3, 4, 5, 0, 1, 2, 6, 7, 8, 9)):
+        body, expected = fixture("code", 1, trial, 0)
+        if trial >= 6:
+            body["temperature"] = 0
+        before = health(base)
+        if before["active_sessions"] or before["pending_requests"]:
+            raise RuntimeError("Use an idle server")
+        row = request(base, model, threading.Barrier(1), (body, expected))
+        after = health(base)
+        if after["generation_tokens_total"] - before["generation_tokens_total"] != row["output"]:
+            raise RuntimeError("Unexpected concurrent generation")
+        hits = after["cached_tokens_total"] - before["cached_tokens_total"]
+        repeat = 6 <= index < 9
+        if hits != (row["prompt"] if repeat else 0):
+            raise RuntimeError("Unexpected cache state. Start with a fresh server.")
+        yield dict(trial=trial, hit=hits, temperature=body["temperature"],
+                   tps=(row["output"] - 1) / (row["end"] - row["first"]),
+                   ms=1000 * (row["first"] - row["start"]), sha=row["output_digest"],
+                   draft=after["mtp_drafted_total"] - before["mtp_drafted_total"],
+                   accept=after["mtp_accepted_total"] - before["mtp_accepted_total"],
+                   copy=after["copy_draft_accepted_total"] - before["copy_draft_accepted_total"])
+        time.sleep(0.3)
+
+
+def run(base, model, kind, width, trial, extended=False):
+    before = health(base)
     if before["active_sessions"] or before["pending_requests"]:
         raise RuntimeError("Use an idle server")
     barrier = threading.Barrier(width)
@@ -131,7 +159,7 @@ def run(base, model, kind, width, trial, extended=False):
     with concurrent.futures.ThreadPoolExecutor(width) as pool:
         rows = list(pool.map(lambda x: request(base, model, barrier, x), items))
     out = sum(r["output"] for r in rows)
-    if health()["generation_tokens_total"] - before["generation_tokens_total"] != out:
+    if health(base)["generation_tokens_total"] - before["generation_tokens_total"] != out:
         raise RuntimeError("Generation count mismatch")
     if kind != "warmup" and any(r["hits"] != 0 for r in rows):
         raise RuntimeError("Cold batch requires zero cached tokens")
@@ -147,15 +175,20 @@ def run(base, model, kind, width, trial, extended=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="HTTP root without /v1")
-    parser.add_argument("--extended", action="store_true",
-                        help="TP2 v0.3.0 cold 4K to 128K suite followed by the archived 16K comparison")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--single", action="store_true", help="Check single-stream sampled and greedy decode")
+    mode.add_argument("--extended", action="store_true",
+                      help="TP2 v0.3.0 cold 4K to 128K suite, archived 16K comparison and mirror boundary")
     args = parser.parse_args()
     base = args.base.rstrip("/")
     with urllib.request.urlopen(base + "/v1/models", timeout=10) as response:
         model = json.load(response)["data"][0]["id"]
+    if args.single:
+        for row in single_stream(base, model):
+            print(json.dumps(row), flush=True)
+        return
     if args.extended:
-        with urllib.request.urlopen(base + "/health", timeout=10) as response:
-            h = json.load(response)
+        h = health(base)
         if (h["max_slots"], h["kv_capacity_tokens"], h["max_seq_len"]) != (4, 4194304, 1048576):
             raise RuntimeError("Expected the four-slot 4M sharded profile")
         plan = [("warmup", n, 0) for n in (1, 4)]
