@@ -18,7 +18,21 @@ A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scrat
 
 This [palmsnipe fork](https://github.com/palmsnipe/NemoChonk-Engine) extends [MiaAI-Lab’s engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) with optional layer-wise KV sharding and spark-attic support for NemoChonk Flash 422B FITQ2 3.5 bpw. The standard launcher still defaults to upstream’s unsharded configuration.
 
-**Choose Profile B for long conversations.** It provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
+**For long conversations**, the [guarded 4M configuration](KV-SHARDING.md) provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
+
+### Flash TP2 v0.3.0 · Faster long prompts and closer stream starts
+
+With four cold 128K prompts, the new 12K prefill batch processed **2,709 input tokens/s**, up 13.3% from v0.2.0. An optional shorter final round brought the four streams’ first tokens within **0.90 seconds** of each other after restart. It trades some of the median latency gain for more evenly timed responses.
+
+| Four simultaneous 128K prompts | Aggregate prefill | Median time to first token | First-to-last start gap |
+|---|---:|---:|---:|
+| v0.2.0 · 8K batch | 2,392 tok/s | 219.13 s | 1.33 s |
+| v0.3.0 · 12K batch (C) | 2,709 tok/s | 188.23 s | 11.55 s |
+| v0.3.0 · 12K with synchronized starts (E2) | 2,693 tok/s | 194.70 s | 0.90 s |
+
+Each row measures one cold batch on the same two Sparks with identical inputs. Choose C for the lowest measured median wait or E2 when agents should start replying together. Both are [opt-in profiles](KV-SHARDING.md#experimental-prefill-options). Rebuild both ranks and keep the external memory guards running.
+
+**Coding decode** averaged 68.49 tok/s at two streams and 99.83 tok/s at four across two six-trial runs with the synchronized configuration. Three scheduler overrides showed no consistent improvement. See the [prefill study](benchmarks/flash-tp2/v0.3.0/), [timing comparison](benchmarks/flash-tp2/v0.3.0/followup/) and [decode retest](benchmarks/flash-tp2/v0.3.0/concurrent/).
 
 ### Flash TP2 v0.2.0 · Faster follow-ups after tool calls
 

@@ -337,7 +337,10 @@ if [[ "${NC_TP2_SHARD:-0}" == 1 ]]; then
     die "Sharded KV requires rank-1 vision, memory checking, 117 GiB available and a 5 GiB reserve"
   case "${NC_KV_POOL_PAGES}:${MAX_BATCH}" in
     12288:16384|16384:8192) ;;
-    *) die "Use 12288 pages with batch 16384 or 16384 pages with batch 8192" ;;
+    16384:12288)
+      [[ "${NC_SHARD_COMPACT:-0}" == 1 ]] || die "4M KV with batch 12288 requires NC_SHARD_COMPACT=1"
+      ;;
+    *) die "Use 12288 pages with batch 16384 or 16384 pages with batch 8192 (12288 with compact scratch)" ;;
   esac
 fi
 command -v docker >/dev/null 2>&1 || die "docker is not installed on $(hostname)."

@@ -445,7 +445,10 @@ private:
     KvPagePool kv_pool_;
     bool kv_split_ = false;
     bool shard_attn_ = false;
+    bool shard_mirror_ = false;
+    bool shard_mirror_sp_ = false;
     bool shard_spec_ = false;
+    bool shard_pair_single_ = false;
     void verify_attention(int layer, int rows, int qkv_dim, int q_dim,
                           const SmqaLaneBatch* batch, int lanes, int max_rows,
                           int topk, bool long_ctx, int heads);
@@ -464,8 +467,8 @@ private:
         const bool here = tp_.rank() == owner;
         // Index projections are dead here. The TP2 index scratch has D
         // elements per row and is disjoint from attention output and TopK.
-        // Sequence-parallel DSA is disabled for sharded KV, so its events
-        // are available. Join before the next collective or scratch reuse.
+        // Mirrored sequence-parallel DSA and remote attention never share
+        // this path. Join before the next collective or scratch reuse.
         auto* remote = q;
         if (shard_attn_ && rows >= 64 && q_dim == 4096 && qkv_dim == 4608 &&
             weights_.cfg.dim >= qkv_dim && tp_.rdma_dev().cap >= 8192) {

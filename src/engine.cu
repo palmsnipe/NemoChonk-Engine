@@ -494,7 +494,16 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.gdp_norm_out   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_out_d * 2));
 
     auto al1m = [](size_t x) -> size_t { return (x + (1ULL << 20) - 1) & ~((1ULL << 20) - 1); };
-    if (kv_split_) peer_attention_ = static_cast<__nv_bfloat16*>(alloc(size_t(B)*smqa_q_d*2));
+    // Same lifetime rule as the existing moe_inter alias below. Large
+    // attention and grouped MoE run in disjoint windows. Small overlap
+    // (decode/verify) needs a private prefix for up to 32 expert rows.
+    const char* compact_env = std::getenv("NC_SHARD_COMPACT");
+    const bool compact = kv_split_ && fitq2_tp2_alias && fitq2_tp4_og10 &&
+                         compact_env && std::atoi(compact_env) == 1;
+    if (kv_split_ && B == 12288 && !compact)
+        throw std::runtime_error("12K sharded prefill requires compact scratch and FITQ2 aliasing");
+    const size_t peer_bytes = size_t(B) * smqa_q_d * sizeof(__nv_bfloat16);
+    if (kv_split_ && !compact) peer_attention_ = static_cast<__nv_bfloat16*>(alloc(peer_bytes));
     const int idx_q_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : B;
     if (fitq2_tp2_alias) {
         // Disjoint alias inside gdp_qkv_gate (GDP and SMQA never overlap in prefill win3_pipe or decode loop;
@@ -529,7 +538,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     }
     scratch_.idx_weights    = static_cast<float*>(alloc(static_cast<size_t>(B) * dsa_h * sizeof(float)));
     scratch_.max_score_rows = 32;
-    scratch_.idx_scores     = static_cast<float*>(alloc(static_cast<size_t>(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float)));
+    const size_t score_bytes = size_t(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float);
+    if (!compact) scratch_.idx_scores = static_cast<float*>(alloc(score_bytes));
 
     const int router_rows   = fitq2_tp4_seq ? fitq2_own_cap : B;
     scratch_.moe_router_logits = static_cast<float*>(alloc(static_cast<size_t>(router_rows) * cfg.moe_num_experts * sizeof(float)));
@@ -596,7 +606,21 @@ void NemoChonkEngine::allocate_scratchpads() {
         ? std::max<size_t>(static_cast<size_t>(B) * cfg.moe_top_k * og10_slot_bytes,
                            32ULL * cfg.moe_top_k * moe_L * 2)
         : (static_cast<size_t>(B) * cfg.moe_top_k * moe_L * 2);
-    scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
+    if (compact) {
+        // One full, aligned BF16 grouped output region for small overlapping
+        // batches. Score and peer buffers never overlap one another.
+        const size_t peer_at = al1m(size_t(32) * cfg.moe_top_k * moe_L * sizeof(__nv_bfloat16));
+        const size_t scores_at = peer_at + al1m(peer_bytes);
+        const size_t pool = std::max(moe_og_bytes, scores_at + score_bytes);
+        auto* region = static_cast<uint8_t*>(alloc(pool));
+        scratch_.moe_o_grouped = reinterpret_cast<__nv_bfloat16*>(region);
+        peer_attention_ = reinterpret_cast<__nv_bfloat16*>(region + peer_at);
+        scratch_.idx_scores = reinterpret_cast<float*>(region + scores_at);
+        std::printf("[shard] compact scratch saved %.2f MiB at B=%d\n",
+                    (moe_og_bytes + peer_bytes + score_bytes - pool) / 1048576.0, B);
+    } else {
+        scratch_.moe_o_grouped = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
+    }
     scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
     scratch_.moe_gather_wt     = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
     scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 512) : B);
@@ -936,7 +960,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
 
         if (kv_split_) {
             const bool valid = (actual_pages==12288 && rt.max_batch_tokens<=16384) ||
-                               (actual_pages==16384 && rt.max_batch_tokens<=8192);
+                               (actual_pages==16384 && rt.max_batch_tokens<=8192) ||
+                               (actual_pages==16384 && rt.max_batch_tokens==12288 &&
+                                std::getenv("NC_SHARD_COMPACT") &&
+                                std::atoi(std::getenv("NC_SHARD_COMPACT"))==1);
             AtticKV::require(valid,"tested pool and workspace bounds");
             std::printf("[shard] rank=%d local layers=%d pages=%d max_batch=%d\n",
                         tp_.rank(),n_smqa_tot,actual_pages,rt.max_batch_tokens);
@@ -1001,7 +1028,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         return def;
     };
     shard_spec_ = kv_split_ && env_bool("NC_SHARD_SPEC", false);
-    if (kv_split_) std::printf("[shard] paired verify=%d\n", int(shard_spec_));
+    shard_pair_single_ = kv_split_ && env_bool("NC_SHARD_PAIR_SINGLE", false);
+    if (kv_split_) std::printf("[shard] paired verify=%d single=%d\n",
+                               int(shard_spec_), int(shard_pair_single_));
+    shard_mirror_ = kv_split_ && env_bool("NC_SHARD_MIRROR", false);
+    shard_mirror_sp_ = shard_mirror_ && env_bool("NC_SHARD_MIRROR_SP", false);
+    if (kv_split_) std::printf("[shard] temporary KV mirror=%d\n", int(shard_mirror_));
     shard_attn_ = kv_split_ && env_bool("NC_SHARD_ATTN", false);
     if (kv_split_) std::printf("[shard] attention=%d\n", int(shard_attn_));
     const bool is_nano_tp1  = (rt.tp_world == 1 && weights_.cfg.is_nano());
@@ -1791,7 +1823,11 @@ void NemoChonkEngine::verify_attention(int layer, int rows, int qkv_dim, int q_d
 {
     // Keep split-K for long histories. For short graphs stage peer queries in
     // the unused tail of the prefill output buffer, never over a live tensor.
-    if (shard_spec_ && !long_ctx && heads == 16 && qkv_dim == 4608 && q_dim == 4096 &&
+    // Select by graph shape on both ranks, never by local queue occupancy.
+    // Single-lane pairing leaves MTP checkpoint placement and all multi-lane
+    // graphs alone. The paired kernel preserves per-head reduction order.
+    const bool paired = shard_spec_ || (shard_pair_single_ && lanes == 1);
+    if (paired && !long_ctx && heads == 16 && qkv_dim == 4608 && q_dim == 4096 &&
         rows <= 32 && rows * (q_dim + qkv_dim) <= weights_.rt.max_batch_tokens * q_dim &&
         tp_.rdma_dev().cap >= 8192) {
         const int owner = layer & 1;
@@ -1812,6 +1848,31 @@ void NemoChonkEngine::verify_attention(int layer, int rows, int qkv_dim, int q_d
         launch_sparse_mqa_fp8_attn_lanes_dev(query, batch, lanes, max_rows, local_kv(layer),
             scratch_.idx_topk, result, topk, main_stream_, long_ctx, rows, heads);
     });
+}
+
+// Each block copies a 4 KiB stripe. The index scale plane travels with its
+// K page. Source offsets must be wide enough for the full physical pool.
+static __global__ void gather_tp2_prefix_kernel(
+        const uint4* kv, const uint4* idx, const uint32_t* table,
+        uint4* flat_kv, uint4* flat_idx) {
+    constexpr size_t K = KV_PAGE_BYTES / sizeof(uint4);
+    constexpr size_t I = INDEXER_PAGE_BYTES / sizeof(uint4);
+    const size_t row = blockIdx.y, src = table[row];
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < K) flat_kv[row*K + i] = kv[src*K + i];
+    else if (i < K+I) flat_idx[row*I + (i-K)] = idx[src*I + (i-K)];
+}
+
+void gather_tp2_prefix(const uint8_t* kv, const uint8_t* index, const uint32_t* table,
+                       uint8_t* dst_kv, uint8_t* dst_idx, int pages, cudaStream_t stream) {
+    if (!pages) return;
+    constexpr size_t bytes = KV_PAGE_BYTES + INDEXER_PAGE_BYTES;
+    static_assert(KV_PAGE_BYTES % 16 == 0 && INDEXER_PAGE_BYTES % 16 == 0);
+    const dim3 grid((bytes + 4095) / 4096, pages);
+    gather_tp2_prefix_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(kv), reinterpret_cast<const uint4*>(index), table,
+        reinterpret_cast<uint4*>(dst_kv), reinterpret_cast<uint4*>(dst_idx));
+    NC_CUDA_CHECK(cudaGetLastError());
 }
 
 void NemoChonkEngine::run_sparse_mqa_layer(
@@ -1844,7 +1905,38 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     const int t_short = std::max(0, std::min(T, dsa_topk - start_pos));
     const int T_long  = T - t_short;
 
-    if (!shard_attn_ || owns_kv(layer)) {
+    // Single-chunk prefill only. Both ranks compute identical K/V for new
+    // rows. The owner persists them in paged KV. Its peer discards the flat
+    // view before the next layer. Packed and decode paths keep their ABI.
+    const bool mirror = shard_mirror_ && layer < cfg.n_smqa_layers() &&
+        smqa.idx_wq_b.mode == WeightQuantMode::FITQ2 &&
+        mirror_fits(start_pos, T, size_t(weights_.rt.max_batch_tokens) * q_local * 2,
+                    KV_PAGE_BYTES + INDEXER_PAGE_BYTES);
+    if (mirror) {
+        static bool first_mirror = true;
+        if (first_mirror && start_pos) {
+            std::printf("[shard] rank=%d mirror prefix=%d rows=%d\n", tp_.rank(), start_pos, T);
+            first_mirror = false;
+        }
+        const int prefix_pages = start_pos / KV_PAGE_TOKENS;
+        const int total_pages = (start_pos + T + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+        auto* flat = reinterpret_cast<uint8_t*>(peer_attention_);
+        auto* index = flat + total_pages * KV_PAGE_BYTES;
+        if (prefix_pages) {
+            const int owner = layer & 1;
+            if (owns_kv(layer))
+                gather_tp2_prefix(kv_cache, idx_cache, pt, flat, index, prefix_pages, main_stream_);
+            launch_rdma_tp2_copy(tp_.rdma_dev(), flat, prefix_pages * KV_PAGE_BYTES, owner, main_stream_);
+            launch_rdma_tp2_copy(tp_.rdma_dev(), index, prefix_pages * INDEXER_PAGE_BYTES, owner, main_stream_);
+        }
+        if (!owns_kv(layer)) {
+            kv_cache = flat;
+            idx_cache = index;
+            pt = nullptr;  // logical row number equals physical row number
+        }
+    }
+    const bool compute_here = mirror || owns_kv(layer);
+    if (!shard_attn_ || compute_here) {
         if (!precomputed_qkv) {
             launch_linear(lt_handle_, normed_in, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, main_stream_);
@@ -1871,12 +1963,20 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
     const bool is_fitq2_tp2_dsa = (tp_.world() == 2) && (smqa.idx_wq_b.mode == WeightQuantMode::FITQ2);
     const bool use_dsa_sp =
-        !kv_split_ && env_v7_dsa_sp && tp_.active() && tp_.rdma_active() && (tp_.world() == 4 || is_fitq2_tp2_dsa) &&
+        (!kv_split_ || (mirror && shard_mirror_sp_)) &&
+        env_v7_dsa_sp && tp_.active() && tp_.rdma_active() && (tp_.world() == 4 || is_fitq2_tp2_dsa) &&
         (rdma_stream_ != nullptr) && (dsa_local_ready_ev_ != nullptr) && (dsa_ag_done_ev_ != nullptr) &&
         (T_long >= env_v7_dsa_sp_min_long) && (dsa_h == 4 || dsa_h == 8) && (s_dsa_persist != 0) &&
         (dsa_topk == 2048);
 
     if (use_dsa_sp) {
+        // The peer has a contiguous prefix, the owner retains its page table.
+        // The gather and both prefix copies precede the indexer's ready event.
+        static bool first_mirror_sp = true;
+        if (mirror && first_mirror_sp) {
+            std::printf("[shard] rank=%d split index rows=%d at %d\n", tp_.rank(), T_long, start_pos);
+            first_mirror_sp = false;
+        }
         // Round 7 Bet B: Sequence-Parallel DSA Indexer + Balanced 512-Row Packed uint16_t/int32_t AG!
         // 1. Write complete replicated FP8 indexer K cache across all T rows on all ranks (Landmine #7 guard).
         launch_dsa_indexer_cache_k_only(scratch_.idx_k_norm, idx_cache, T, start_pos, main_stream_, pt);
@@ -2003,11 +2103,11 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                 T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
         }
     } else {
-        if (owns_kv(layer) && t_short > 0) {
+        if (compute_here && t_short > 0) {
             launch_dsa_indexer_cache_k_only(scratch_.idx_k_norm, idx_cache, t_short, start_pos, main_stream_, pt);
         }
 
-        if (owns_kv(layer) && T_long > 0) {
+        if (compute_here && T_long > 0) {
             const __nv_bfloat16* normed_long = normed_in + static_cast<size_t>(t_short) * cfg.dim;
             launch_layernorm(normed_long, smqa.idx_q_norm_w, smqa.idx_q_norm_b,
                              scratch_.idx_q_norm, T_long, cfg.dim, cfg.dsa_norm_eps, main_stream_);
@@ -2050,17 +2150,19 @@ void NemoChonkEngine::run_sparse_mqa_layer(
             run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
-        if (owns_kv(layer)) {
+        if (compute_here) {
             launch_sparse_mqa_write_fp8_kv_strided(
                 scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
         }
 
         // 3. Online-softmax FP8 Sparse MQA attention (local Q heads, 1 KV head, head_dim=256, NoPE)
-        shared_attention(layer, T, qkv_local, q_local, [&](auto* query, auto* result) {
+        auto attend = [&](auto* query, auto* result) {
             launch_sparse_mqa_fp8_attn(
                 query, kv_cache, scratch_.idx_topk, result,
                 T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
-        });
+        };
+        if (mirror) attend(scratch_.smqa_qkv, scratch_.smqa_attn_out);
+        else shared_attention(layer, T, qkv_local, q_local, attend);
     }
 
     // 4. Column-sharded output projection wo + TP AllReduce
@@ -12055,7 +12157,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const char* v = std::getenv("NC_SHARD_PACK");
         return v && std::atoi(v) != 0;
     }();
-    if (kv_split_) std::printf("[shard] packed direct=%d\n", int(pack_direct));
+    const bool short_final_round = kv_split_ && [] {
+        const char* v = std::getenv("NC_SHARD_TAIL");
+        return v && std::atoi(v) == 1;
+    }();
+    if (kv_split_) std::printf("[shard] packed direct=%d short final round=%d\n",
+                               int(pack_direct), int(short_final_round));
     const int max_mtp_k = std::min(is_flash_tp_srv ? 4 : 3, std::max(0, weights_.rt.mtp_steps));
     std::vector<std::unique_ptr<ActiveSession>> active(num_slots);
     uint64_t lru_clock = 1;
@@ -13445,6 +13552,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (pos < sess.stable_prompt_end && pos + cur_len >= sess.stable_prompt_end) {
                 cur_len = sess.stable_prompt_end - pos;
                 next_chunk_is_last = true;
+            }
+
+            // Repartition only comparable, text-only requests in the same
+            // final round. No barrier, timer or deferred first-token emission.
+            if (short_final_round && cnt_decoding == 0 && cnt_active > 1 &&
+                sess.req.images.empty() && sess.forced_ckpt_pos <= pos) {
+                const auto end_of = [](const ActiveSession& a) {
+                    return a.stable_prompt_end > a.prefill_pos ? a.stable_prompt_end
+                        : static_cast<int>(a.req.prompt_ids.size());
+                };
+                for (int i = 0; i < num_slots; ++i) {
+                    if (i == pf_slot || !active[i]) continue;
+                    const auto& peer = *active[i];
+                    if (peer.prefill_done || !peer.req.images.empty() ||
+                        peer.forced_ckpt_pos > peer.prefill_pos) continue;
+                    const int shorter = prefill_tail_split(pos, cur_len, end_of(sess),
+                                                           end_of(peer), peer.prefill_pos, chunk_sz);
+                    if (shorter == cur_len) continue;
+                    cur_len = shorter;
+                    // Preserve the existing direct-answer boundary without
+                    // consuming a second global checkpoint for this extra cut.
+                    next_chunk_is_last = sess.stable_prompt_end == 0;
+                    break;
+                }
             }
 
             if (cur_len > 0) {

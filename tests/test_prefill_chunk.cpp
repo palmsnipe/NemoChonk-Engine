@@ -203,7 +203,56 @@ static void test_random_prompts() {
     }
 }
 
+static void test_prefill_tail_split() {
+    using nc::prefill_tail_split;
+    constexpr int batch = 12288;
+    // Final rounds of similar independent prompts can each have a different
+    // remainder, including an exactly aligned end and a peer already split.
+    for (int pos : {batch, 5 * batch, 10 * batch, 85 * batch}) {
+        for (int rows = 1536; rows <= batch && pos + rows <= (1 << 20); ++rows) {
+            const int end = pos + rows;
+            int n = prefill_tail_split(pos, rows, end, end, pos, batch);
+            assert(n > 0 && n < rows && n % 256 == 0 && rows - n <= 256);
+            assert(prefill_tail_split(pos, rows, end, end, pos + n, batch) == n);
+            assert(prefill_tail_split(pos + n, rows - n, end, end, pos, batch) == rows - n);
+            assert(prefill_tail_split(pos, rows, end + 2, end, pos, batch) == rows);
+            assert(prefill_tail_split(pos, rows, end, end, end, batch) == rows);
+            assert(prefill_tail_split(pos, rows, end, end + 513, pos, batch) == rows);
+            assert(prefill_tail_split(pos, rows, end, end, pos - batch, batch) == rows);
+        }
+    }
+    assert(prefill_tail_split(0, 4096, 4096, 4096, 0, batch) == 4096);
+    assert(prefill_tail_split(8193, 3000, 11193, 11193, 8193, batch) == 3000);
+}
+
 int main() {
+    test_prefill_tail_split();
+    constexpr size_t page = 256 * (528 + 132);
+    constexpr size_t bytes = 64u << 20;
+    assert(nc::mirror_fits(0, 8192, bytes, page));
+    assert(nc::mirror_fits(8192, 8192, bytes, page));
+    assert(nc::mirror_fits(8192, 8191, 64*page, page));
+    assert(!nc::mirror_fits(8192, 8193, 64*page, page));
+    assert(!nc::mirror_fits(8191, 8192, bytes, page));
+    assert(!nc::mirror_fits(0, 511, bytes, page));
+    assert(!nc::mirror_fits(8192, 512, bytes, page));
+    assert(!nc::mirror_fits(1 << 20, 8192, bytes, page));
+    // Sweep the entire 1M window with both sharded 4M profiles. Full
+    // prefixes cross the mirror boundary and must return to owner-only KV.
+    for (int batch : {8192, 12288}) {
+        const size_t cap = size_t(batch) * 4096 * 2;
+        const size_t last = cap / page * 256;
+        assert(nc::mirror_fits(int(last) - batch, batch, cap, page));
+        assert(!nc::mirror_fits(int(last) - batch + 256, batch, cap, page));
+        for (int pos = 0; pos < (1 << 20); pos += 256) {
+            const int rows = std::min(batch, (1 << 20) - pos);
+            const bool fits = nc::mirror_fits(pos, rows, cap, page);
+            if (fits) {
+                assert(rows >= 512 && pos <= rows * 12);
+                assert((size_t(pos) + rows) * 660 <= cap);
+            }
+        }
+    }
     test_turn_position();
     test_shared_system_prompt();
     test_shared_document_in_user_turn();

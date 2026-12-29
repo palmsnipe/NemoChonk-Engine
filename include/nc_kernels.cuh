@@ -9,6 +9,10 @@
 
 namespace nc {
 
+// Copy complete logical pages from one layer to a private contiguous mirror.
+void gather_tp2_prefix(const uint8_t* kv, const uint8_t* index, const uint32_t* table,
+                       uint8_t* dst_kv, uint8_t* dst_idx, int pages, cudaStream_t stream);
+
 // ============================================================================
 // 1. Wide Residual + RMSNorm + Dynamic Quantization (src/kernels/wide_residual.cu)
 // ============================================================================

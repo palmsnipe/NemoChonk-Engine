@@ -2,12 +2,13 @@
 
 This fork targets two headless GB10 Sparks connected by the existing RDMA transport. It uses the same FITQ2 weights and FP8 KV and index formats. The ordinary unsharded path remains the default.
 
-Each sequence still uses one shared page table with 256 tokens per logical page. The even-numbered sparse attention layers live on rank 0 and the odd ones on rank 1. Rank 0 also owns the draft layer. Vision stays on rank 1. Both ranks project queries and outputs as before. The owner runs attention for each half and transfers the peer query and result over RDMA. This adds two synchronization points per attention layer. Sharded execution skips the replicated-cache sequence-parallel prefill and row-parallel draft cache paths.
+Each sequence still uses one shared page table with 256 tokens per logical page. The even-numbered sparse attention layers live on rank 0 and the odd ones on rank 1. Rank 0 also owns the draft layer. Vision stays on rank 1. Both ranks project queries and outputs as before. The owner runs attention for each half and transfers the peer query and result over RDMA. This adds two synchronization points per attention layer. The default sharded path skips replicated-cache sequence-parallel prefill and row-parallel draft caching. The opt-in mirror path below changes prefill only.
 
 | Shared tokens | Pages | Maximum prefill batch | Per-session ceiling |
 |---:|---:|---:|---:|
 | 3,145,728 | 12,288 | 16,384 | 1,048,576 |
 | 4,194,304 | 16,384 | 8,192 | 1,048,576 |
+| 4,194,304 | 16,384 | 12,288 with compact scratch only | 1,048,576 |
 
 Four sessions share the pool dynamically. The 3M profile cannot hold four unrelated full-length sessions. Leave room for output, speculation and checkpoint pages even at 4M.
 
@@ -31,6 +32,35 @@ DRY_RUN=1 ./start-flash-fitq-tp2.sh
 ```
 
 For 3M, change both `NC_KV_POOL_PAGES=12288` and `MAX_BATCH=16384`. Use a separate shell for the standard unsharded launcher.
+
+## Experimental prefill options
+
+Apply these switches to the guarded 4M configuration above. All three are off by default.
+
+* `NC_SHARD_MIRROR=1` lets each GPU attend to its own queries during eligible large prefills. The owner gathers complete prefix pages, including index scales, into existing scratch space. Its peer receives a temporary contiguous view for one layer. Only the owner commits new KV. Small batches, unaligned prefixes, too much history and oversized prefixes use the owner path.
+* `NC_SHARD_MIRROR_SP=1` also splits sparse index scoring across both GPUs when the prefix is mirrored and the sequence-parallel indexer is eligible. It needs the first switch.
+* `NC_SHARD_COMPACT=1` reuses the grouped expert output region for peer and score scratch. The first 32 rows of expert output remain separate for overlapped decode and verification. This switch requires compatible FITQ2 scratch aliases for `MAX_BATCH=12288`. The launcher and engine reject a 16,384-row batch with the 4M pool.
+
+Two independent opt-in switches address stream timing on the 12K profile. Both default to zero.
+
+* `NC_SHARD_TAIL=1` gives comparable long text prompts a short final round. The scheduler handles up to one page per request in that round. The starts cluster closer together, at the cost of later first content on the earliest stream. This leaves the mixed-decode, vision and single-request paths alone.
+* `NC_SHARD_PAIR_SINGLE=1` uses the paired attention kernel when a short verification or drafting graph has just one lane. Keep `NC_SHARD_SPEC=0` to retain the original multi-lane and checkpoint behavior. Both ranks choose the same path from the graph shape.
+
+To reproduce v0.3.0 on a configured cluster, first apply the guarded 4M exports above. Add these variables in the same shell before the dry run. Keep both watchdogs active for the actual start.
+
+```bash
+# C: maximize measured cold prefill throughput
+export NC_SHARD_MIRROR=1 NC_SHARD_MIRROR_SP=1 NC_SHARD_COMPACT=1 MAX_BATCH=12288
+export NC_SHARD_TAIL=0 NC_SHARD_PAIR_SINGLE=0
+# E2: include the next line for closer stream starts and single-lane pairing
+export NC_SHARD_TAIL=1 NC_SHARD_PAIR_SINGLE=1
+unset NC_STOCH_COPY_CONC_MIN_LEN NC_V7_MULTI_RHO_SCALE
+DRY_RUN=1 ./start-flash-fitq-tp2.sh
+```
+
+See the [timing and decode comparison](benchmarks/flash-tp2/v0.3.0/followup/) and [scheduler retest](benchmarks/flash-tp2/v0.3.0/concurrent/).
+
+Changing the prefill batch affects transient memory and scheduling. Keep all checks and both external watchdogs in place. See the [two-Spark comparison](benchmarks/flash-tp2/v0.3.0/) before selecting a profile.
 
 ## Validation
 
