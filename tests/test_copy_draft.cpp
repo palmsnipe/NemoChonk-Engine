@@ -205,6 +205,9 @@ int main() {
     const int mix_rmin = nc::fused_r_min(3, mix_copy, 1); // (6+1)+(1+1)+(4+1)=14
     expect("fused rmin mixed", mix_rmin, 14);
     expect("fused rmax mixed", nc::fused_r_max_branch(mix_rmin, 1, 20), 17);
+    expect("fused rmax mixed k4off", nc::fused_r_max_branch(mix_rmin, 1, 20, false), 16);
+    expect("fused rmax gpu B4 k4off", nc::fused_r_max_branch(8, 4, 20, false), 16);
+    expect("fused rmax gpu B4 k4on", nc::fused_r_max_branch(8, 4, 20, true), 17);
     expect("fused branch count", nc::fused_branch_count(mix_rmin, 17), 4);
     expect("fused branch empty", nc::fused_branch_count(10, 9), 0);
     const int32_t gpu_only[8] = {0, 0, 0, 0, 0, 0, 0, 0};

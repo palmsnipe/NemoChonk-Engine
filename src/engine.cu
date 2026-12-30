@@ -6603,7 +6603,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr, nullptr, 0,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_dense_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 pf_ffn_ptr, pf_ffn_bytes, false, use_ar_v2 ? &pl_mid : nullptr,
@@ -6651,7 +6652,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr,
                 nullptr, 0,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_shared_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 nullptr, 0u, false, &pl_zero,
@@ -6715,7 +6717,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr,
                 scratch_.moe_latent_o, cfg.moe_latent_dim,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_shared_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 pf_sh_ptr, pf_sh_bytes, false, use_ar_v2 ? &pl_mid : nullptr,
@@ -8894,9 +8897,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const int32_t* h_win_all, bool long_ctx, bool use_draft, int max_local_k,
     const FusedMultiSpecCfg& multi_cfg)
 {
-    const bool is_fitq2_tp4 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
-    const int max_b_allowed = is_fitq2_tp4 ? 8 : 4;
-    if (B < 2 || B > max_b_allowed || !tp_.active() || !tp_.rdma_active() ||
+    if (B < 2 || B > FUSED_MULTI_MAX_B || !tp_.active() || !tp_.rdma_active() ||
         !tp4_mtp_graph_enabled_ || !tp4_trunk_graph_enabled_ ||
         !enable_dist_stoch_verify_ || !weights_.rt.enable_sharded_lm_head ||
         !weights_.pca_draft_head.enabled || weights_.pca_draft_head.rank != 256 ||
@@ -8938,7 +8939,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     }
     const int r_min = nc::fused_r_min(B, multi_cfg.copy_total_k, m_gpu);
     const int r_cap = std::max(0, std::min(32, multi_cfg.r_cap));
-    const int r_max_branch = nc::fused_r_max_branch(r_min, m_gpu, r_cap);
+    const int r_max_branch = nc::fused_r_max_branch(r_min, m_gpu, r_cap, allow_multi_k4);
     const int branch_count = nc::fused_branch_count(r_min, r_max_branch);
     if (multi_cfg.r_min != r_min || multi_cfg.r_max_branch != r_max_branch ||
         branch_count <= 0 || r_cap < r_min || r_max_branch > 32 ||
@@ -14295,7 +14296,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     bool minimal_ok = false;
                     if (k_need > used_k[b]) {
                         int min_tokens = pos_before[b] + used_k[b] + 2;
-                        min_tokens = std::max(min_tokens, mtp_base_pos[b] + std::max(1, mtp_km_all) + 2);
+                        min_tokens = std::max(min_tokens, mtp_base_pos[b] + std::max(1, used_k[b]) + 2);
                         minimal_ok = ensure_slot_kv_pages(s, min_tokens, main_stream_);
                     }
                     if (minimal_ok) {
@@ -14557,7 +14558,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 for (int b = 0; b < B; ++b) tmp[b] = used_copy_draft[b] ? used_k[b] : 0;
                 return tmp;
             }(), m_gpu_host);
-            const int r_max_host = nc::fused_r_max_branch(r_min_host, m_gpu_host, planned_multi_rcap);
+            const int r_max_host = nc::fused_r_max_branch(r_min_host, m_gpu_host, planned_multi_rcap, fitq2_v7_k4_on);
             if (m_gpu_host < 1 || r_min_host > r_max_host || r_max_host > 32) ok_multi = false;
             fused_r_min_host = r_min_host;
             fused_r_max_host = r_max_host;
@@ -15531,7 +15532,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (copy_contract[b] == 0) ++m_gpu_chk;
             }
             const int exp_rmin = nc::fused_r_min(B, copy_contract, m_gpu_chk);
-            const int exp_rmax = nc::fused_r_max_branch(exp_rmin, m_gpu_chk, planned_multi_rcap);
+            const int exp_rmax = nc::fused_r_max_branch(exp_rmin, m_gpu_chk, planned_multi_rcap, fitq2_v7_k4_on);
             if (exp_rmin != fused_r_min_host || exp_rmax != fused_r_max_host ||
                 !nc::fused_chosen_contract_ok(B, copy_contract, scratch_.h_pin_chosen_k,
                                               gpu_k_cap_host, fused_r_min_host, fused_r_max_host)) {

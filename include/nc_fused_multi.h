@@ -125,8 +125,8 @@ inline int fused_r_min(int B, const int32_t* copy_total_k, int m_gpu) {
     return r;
 }
 
-inline int fused_r_max_branch(int r_min, int m_gpu, int r_cap) {
-    return std::min({32, r_cap, r_min + 2 * m_gpu + 1});
+inline int fused_r_max_branch(int r_min, int m_gpu, int r_cap, bool allow_multi_k4 = true) {
+    return std::min({32, r_cap, r_min + 2 * m_gpu + (allow_multi_k4 ? 1 : 0)});
 }
 
 inline int fused_branch_count(int r_min, int r_max) {
