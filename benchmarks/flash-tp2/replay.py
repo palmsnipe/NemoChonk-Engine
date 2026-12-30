@@ -85,7 +85,7 @@ def fixture(kind, width, trial, lane, extended=False):
                 enable_thinking=kind == "warmup"), expected
 
 
-def request(base, model, barrier, item):
+def request(base, model, barrier, item, *, allow_reasoning_only=False):
     body, expected = item
     signature = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     req = urllib.request.Request(base + "/v1/chat/completions",
@@ -123,7 +123,8 @@ def request(base, model, barrier, item):
     answer = "".join(text).strip()
     if expected is not None and answer != expected:
         raise ValueError(f"Retrieval mismatch for {signature}")
-    if body["max_tokens"] == 400 and (not answer or usage["completion_tokens"] != 400):
+    has_output = bool(answer) or (allow_reasoning_only and reason)
+    if body["max_tokens"] == 400 and (not has_output or usage["completion_tokens"] != 400):
         raise ValueError(f"Incomplete coding workload {signature}: {finish=}, "
                          f"tokens={usage['completion_tokens']}, visible={bool(answer)}")
     if body["max_tokens"] == 400 and end - last > 1:
