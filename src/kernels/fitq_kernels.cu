@@ -9910,6 +9910,15 @@ void launch_moe_fitq2_latent(
             : env_moe_w2_noatomic;
         const bool use_noatomic = want_noatomic && (total_slots <= 160) && ((L & 127) == 0) &&
                                   (slot_partial_bytes <= (1ULL << 20));
+        if (use_noatomic) {
+            static const bool logged = [](int rows) {
+                const char* e = std::getenv("NC_TP2_DISPATCH_LOG");
+                if (e && std::atoi(e))
+                    std::fprintf(stderr, "[dispatch] W2 no-atomic T=%d\n", rows);
+                return true;
+            }(T);
+            (void)logged;
+        }
         // Alias inside stream-private ws.xrot_bf16 (unused for T <= 16): [0, 1 MiB) slot_partial, [1 MiB, +640 B) tok_to_slot
         float*   slot_partial = use_noatomic ? reinterpret_cast<float*>(ws.xrot_bf16) : nullptr;
         int32_t* tok_to_slot  = use_noatomic
@@ -9995,6 +10004,15 @@ void launch_moe_fitq2_latent(
             const bool use_m64_w2_ldsm = (g_fitq_moe_m64_w2_ldsm_ovr >= 0) ? (g_fitq_moe_m64_w2_ldsm_ovr != 0) : env_m64_w2_ldsm;
             const bool use_m128 = m64 && use_m64_w1_ldsm && use_m64_w2_ldsm && (T <= 65535) &&
                 ((g_fitq_moe_m128_ovr >= 0) ? (g_fitq_moe_m128_ovr != 0) : (env_moe_m128 && (T >= env_moe_m128_min_t)));
+            if (use_m128) {
+                static const bool logged = [](int rows) {
+                    const char* e = std::getenv("NC_TP2_DISPATCH_LOG");
+                    if (e && std::atoi(e))
+                        std::fprintf(stderr, "[dispatch] M128 prefill T=%d\n", rows);
+                    return true;
+                }(T);
+                (void)logged;
+            }
             const bool chunk64 = m64 && !use_m128;
             if (chunk64) {
                 fitq_moe_prefix_and_chunks_k128_kernel<6><<<1, 256, 0, stream>>>(

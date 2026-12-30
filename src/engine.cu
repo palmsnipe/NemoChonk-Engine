@@ -15541,6 +15541,20 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                              B, m_gpu_chk, fused_r_min_host, fused_r_max_host);
                 std::abort();
             }
+            // Trace after verification, without forcing a stream sync or enabling profiling.
+            static const bool trace_multi = [] {
+                const char* e = std::getenv("NC_TP2_DISPATCH_LOG");
+                return e && std::atoi(e) != 0;
+            }();
+            if (trace_multi) {
+                static thread_local bool seen[FUSED_MULTI_MAX_B + 1][DRAFT_MAX_K + 1] = {};
+                const int copy_k = *std::max_element(copy_contract, copy_contract + B);
+                if (!seen[B][copy_k]) {
+                    seen[B][copy_k] = true;
+                    std::fprintf(stderr, "[dispatch] fused verify B=%d gpu=%d copy_max=%d\n",
+                                 B, m_gpu_chk, copy_k);
+                }
+            }
             int cur_r0 = 0;
             max_gpu_draft_k = 0;
             for (int b = 0; b < B; ++b) {
