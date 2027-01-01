@@ -20,6 +20,22 @@ This [palmsnipe fork](https://github.com/palmsnipe/NemoChonk-Engine) extends [Mi
 
 **For long conversations**, the [guarded 4M configuration](KV-SHARDING.md) provides 4,194,304 shared KV tokens, **2.56×** the upstream pool of 1,638,400. Both configurations allow four concurrent sessions with a ceiling of 1,048,576 tokens each, including output. Speculation and checkpoints also use the pool. Full-buffer tests passed. Four simultaneous million-token conversations remain untested.
 
+### Flash TP2 v0.5.0 · Faster prefill and more reliable chat reuse
+
+With four coding requests in flight, the 4M fork delivered **116.3 output tok/s** on two DGX Sparks. On the same hardware and 3.5 bpw checkpoint, [Mia’s engine at d791b4d](https://github.com/MiaAI-Lab/NemoChonk-Engine/commit/d791b4d6587b24cd30e1adcbe8e4a6c071ebd78a) delivered **95.6 tok/s**. Mia’s build led on cold 16K prefill by 138 input tok/s and on reasoning decode by 2.2 output tok/s at that concurrency.
+
+| Concurrent requests | Coding decode, fork | Coding decode, Mia | Cold 16K prefill, fork | Cold 16K prefill, Mia |
+|---:|---:|---:|---:|---:|
+| 1 | 58.2 | 46.4 | 3,100 | 3,103 |
+| 2 | 89.3 | 68.3 | 2,983 | 3,116 |
+| 4 | 116.3 | 95.6 | 2,979 | 3,117 |
+
+Rates are aggregate tok/s across three trials. Coding used short prompts, temperature 0.7, reasoning off and up to 400 output tokens. The separate prefill test used cold retrieval prompts. All three profiles returned 42/42 correct retrieval answers. The v0.4.0 results below used longer cached prompts and a different output limit.
+
+**Switching from long to short chats.** After four 16K conversations, the sharded engine now keeps recent short prompts available by replacing the least recently used unpinned checkpoint. In the 4K follow-up test, cache reuse improved from 4/8 to 8/8 and median time to first token fell from 3.30 s to 0.42 s. An older idle conversation may need to prefill again sooner.
+
+See the [matched benchmark report and CSVs](benchmarks/flash-tp2/mia-d791b4d/) for the comparison with the pre-integration experiment at `9facc77`, [the earlier v0.4.0 comparison](benchmarks/flash-tp2/upstream-64/) and the [guarded 4M setup](KV-SHARDING.md#flash-tp2-v050).
+
 ### Flash TP2 v0.4.0 · Faster cached decode and more reliable direct answers
 
 Four agents with 128K tokens of cached context each generated **112.03 tok/s combined** across five batches on two DGX Sparks. All four cold prompts returned the right retrieval codes. Cold prefill reached **2,698 tok/s** with a median 194.36 seconds to first content and 0.82 seconds between the first and last stream starts.
