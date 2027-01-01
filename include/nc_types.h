@@ -65,6 +65,20 @@ struct LinearWeight {
     __nv_bfloat16* bf16_shadow = nullptr; // Round 3 Bet 1A: optional VRAM-gated pre-dequant BF16 shadow (M > 16)
     uint8_t* scale_lt          = nullptr; // Round 3 Bet 1B: optional 128x4 cuBLASLt MXFP8 tiled scales (M > 16)
     bool mx8_rebase_ok         = false;   // Round 8 W1B: certified all UE8M0 scales in {0} U [10,142] & finite FP8
+    // Round 4: Lossless decode-only MXFP8 sidecars (prefill retains raw data/scale/scale_lt)
+    void*    mx8_sb_tiles      = nullptr; // SbTileK128 [N/32, K/128] (3584 B/tile) for K=3072, N%32==0
+    uint8_t* mx8_sb_meta       = nullptr; // [N, 128]: base, 2b deltas, n_exc (255=raw fallback), 68x12b pos
+    uint8_t* mx8_kmaj_data     = nullptr; // [K/32, 32, N] for reduction-preserving sparse dense_w2
+    uint8_t* mx8_kmaj_scale    = nullptr; // [K/32, N] for reduction-preserving sparse dense_w2
+    // Round 5: Lossless 12-bit BF16 SoA decode sidecars (prefill retains raw BF16)
+    void*    bf16_p12_tiles    = nullptr; // Bf16P12Tile [N/32, K/128] (6144 B/tile)
+    uint8_t* bf16_p12_meta     = nullptr; // Bf16P12Meta [N] (32 B/row, 0..6 exc, 255=raw fallback)
+    // Round 34 D1: Lossless 12-bit row-contiguous BF16 decode sidecars (arbitrary N, K%128==0, 0-ULP)
+    uint8_t* p12r_ms           = nullptr; // [p12r_rows, K] (sign + 7b mantissa)
+    uint8_t* p12r_e4           = nullptr; // [p12r_rows, K/2] (2x 4b exp delta from base_exp)
+    uint8_t* p12r_meta         = nullptr; // Bf16P12Meta [p12r_rows] (32 B/row, folded tile mask)
+    int      p12r_row0         = 0;       // start row in W covered by p12r (for rank-local TP shards)
+    int      p12r_rows         = 0;       // number of rows covered by p12r (0 = disabled)
 
     // Native FITQ 2.0 fields (active iff mode == WeightQuantMode::FITQ2):
     //   data            : uint32_t* streams repacked to output_major [N/16, K/16, W]
@@ -83,6 +97,9 @@ struct LinearWeight {
         if (mode == WeightQuantMode::BF16)  return static_cast<size_t>(N) * K * 2;
         if (mode == WeightQuantMode::MXFP8) return static_cast<size_t>(N) * K;
         if (mode == WeightQuantMode::FITQ2) {
+            if (fitq_code == FitqCode::PLAIN8 || (data == nullptr && fitq_optc_shadow != nullptr)) {
+                return static_cast<size_t>(N) * static_cast<size_t>(K);
+            }
             return static_cast<size_t>(N / 16) * static_cast<size_t>(K / 16) *
                    static_cast<size_t>(fitq_tile_words(fitq_code)) * sizeof(uint32_t);
         }
@@ -108,6 +125,33 @@ struct alignas(128) W2StripeK32 {
 };
 static_assert(sizeof(W2StripeK32) == 4352, "W2StripeK32 must be exactly 4352 bytes (34 x 128B)");
 
+// Round 5: Lossless 12-bit BF16 SoA tile (32 rows x 128 cols: 8,192 B raw -> 6,144 B = -25.0%!).
+struct alignas(128) Bf16P12Tile {
+    uint8_t ms[32][128]; // bit 7 = sign, bits 6..0 = mantissa (100% 128B bursts)
+    uint8_t e4[32][64];  // packed 2x 4-bit exponent offset from row base_exp
+};
+static_assert(sizeof(Bf16P12Tile) == 6144, "Bf16P12Tile must be exactly 6144 bytes (48 x 128B)");
+
+struct alignas(32) Bf16P12Meta {
+    uint8_t  base_exp;       // exponent base in [0..239]
+    uint8_t  n_exc;          // 0..6 exceptions, or 255 = raw BF16 fallback
+    uint16_t pad;
+    uint32_t exc_tile_mask;  // bit (col >> 7) set iff an exception lies in tile ti
+    uint16_t exc_pos[6];     // column index 0..K-1
+    uint16_t exc_val[6];     // exact raw BF16 bit pattern
+};
+static_assert(sizeof(Bf16P12Meta) == 32, "Bf16P12Meta must be exactly 32 bytes");
+
+// Per-expert metadata for ragged / mixed-code FITQ 2.0 routed MoE layers (32 bytes/expert)
+struct alignas(32) FitqExpertMeta {
+    uint64_t w1_stream_off = 0; // uint32 word offset into flat fitq_w1_streams
+    uint64_t w2_stream_off = 0; // uint32 word offset into flat fitq_w2_streams
+    uint32_t h_off         = 0; // element offset into flat fitq_w1_srow (/32 for w1_sign_out & w2_sign_in)
+    uint16_t h_local       = 0; // local hidden_dim for this expert (multiple of 128)
+    uint8_t  w1_code       = 0; // FitqCode
+    uint8_t  w2_code       = 0; // FitqCode
+};
+
 // Stacked MXFP4 routed expert weights for one MoE layer:
 //   w1_data   : [E, N=4096, K/2=384]   uint8 (packed 2x FP4 E2M1)
 //   w1_scale  : [E, N=4096, K/32=24]   uint8 (UE8M0)
@@ -120,20 +164,29 @@ struct MoeRoutedWeights {
     uint8_t* w2_data       = nullptr;
     uint8_t* w2_scale      = nullptr;
     int num_experts        = 512;
-    int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local)
+    int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local, or max_h_local when ragged)
     int latent_dim         = 768;  // expert_latent_dim
     W2StripeK32* w2_kmajor = nullptr;
+    // Round 3: Lossless packed UE8M0 scale sidecars for decode (prefill keeps raw w1_scale / w2_kmajor.scale)
+    uint64_t* w1_sc2_u64   = nullptr; // [E, H_local]: bits[7:0]=base, bits[8+2*k+1:8+2*k]=s[k]-base (span<=3)
+    uint8_t*  w2_sc4_pk    = nullptr; // [E, L/256, H_local/32, 128]: contiguous 4-bit deltas per lean128 thread
+    uint32_t* w2_sc4_meta  = nullptr; // [E, L/256, H_local/32]: bits[7:0]=base (span<=15)
 
-    // Native FITQ 2.0 routed MoE experts (fq3p5, output_major [E, N/16, K/16, 28]):
-    bool      is_fitq2         = false;
-    uint32_t* fitq_w1_streams  = nullptr; // [E, H_local/16, L/16, 28]
-    float*    fitq_w1_srow     = nullptr; // [E, H_local] (pre-multiplied by unit)
-    uint32_t* fitq_w1_sign_in  = nullptr; // [L/32] (shared across all E experts)
-    uint32_t* fitq_w1_sign_out = nullptr; // [E, H_local/32]
-    uint32_t* fitq_w2_streams  = nullptr; // [E, L/16, H_local/16, 28]
-    float*    fitq_w2_srow     = nullptr; // [E, L] (pre-multiplied by unit)
-    uint32_t* fitq_w2_sign_in  = nullptr; // [E, H_local/32] (per-expert!)
-    uint32_t* fitq_w2_sign_out = nullptr; // [E, L/32]
+    // Native FITQ 2.0 routed MoE experts:
+    //   Uniform mode (fitq_expert_meta == nullptr): fq3p5, output_major [E, H_local/16, L/16, 28]
+    //   Ragged/mixed-code mode (fitq_expert_meta != nullptr): tightly packed flat pools indexed by FitqExpertMeta[E]
+    bool            is_fitq2          = false;
+    uint32_t*       fitq_w1_streams   = nullptr;
+    float*          fitq_w1_srow      = nullptr;
+    uint32_t*       fitq_w1_sign_in   = nullptr; // [L/32] (shared across all E experts)
+    uint32_t*       fitq_w1_sign_out  = nullptr;
+    uint32_t*       fitq_w2_streams   = nullptr;
+    float*          fitq_w2_srow      = nullptr; // [E, L] (pre-multiplied by each expert's w2 unit)
+    uint32_t*       fitq_w2_sign_in   = nullptr;
+    uint32_t*       fitq_w2_sign_out  = nullptr; // [E, L/32]
+    FitqExpertMeta* fitq_expert_meta  = nullptr; // [E] non-null iff ragged/mixed-code FITQ2 experts
+    int             fitq_max_w_words  = 28;      // max tile words across all experts in this layer
+    int             top_k             = 10;      // Effective routing top_k for this layer (trunk vs MTP)
 };
 
 // Wide residual connection parameters (num_streams = 3)
@@ -149,6 +202,7 @@ struct GdpLayerWeights {
     LinearWeight w_decay_beta;  // Stacked [w_decay(24), w_beta(72)] -> [96, 3072] (always BF16)
     LinearWeight w_decay_beta_full; // Round 20 Bet 1 (FITQ2 TP=4): full rank-grouped [160, 5632] BF16 for owner decay_beta
     LinearWeight wo;            // [3072, 1536]
+    LinearWeight wo_peer;       // Round 32 Bet D (FITQ2 TP=2, 12 pre-SMQA gdp_only blocks): complementary K-shard [5632, 1280] FQ5
     LinearWeight wo_full;       // Round 23 Bet 2 (FITQ2 TP=4, 12 pre-QP_SMQA blocks): full [5632, 2560] FQ5 for owner wo
     __nv_bfloat16* conv_weight = nullptr; // Stacked [q_conv(3072), k_conv(9216), v_conv(4608)] x 4 -> [16896, 4]
     __nv_bfloat16* A_log       = nullptr; // [24]
@@ -158,7 +212,8 @@ struct GdpLayerWeights {
 
 // Per-layer DSA Indexer + Sparse MQA weights (8 main layers + 1 MTP layer)
 struct SparseMqaLayerWeights {
-    LinearWeight wqkv;          // Stacked [wq(4096), wk(256), wv(256)] -> [4608, 3072]
+    LinearWeight wqkv;          // Stacked [wq(4096), wk(256), wv(256)] -> [4608, 3072], OR wq-only [4096, 5632] when wkv_bf16 != nullptr
+    LinearWeight wkv_bf16;      // Optional exact BF16 [wk(256), wv(256)] -> [512, 5632] when wq is FITQ2 and wk/wv are exact BF16
     LinearWeight wo;            // [3072, 4096]
     LinearWeight wqkv_full;     // Round 20 Bet 3 (FITQ2 TP=4): full [8704, 5632] (32 Q + K + V) for QP SMQA
     LinearWeight wo_full;       // Round 20 Bet 3 (FITQ2 TP=4): full [5632, 8192] for QP SMQA
@@ -171,11 +226,36 @@ struct SparseMqaLayerWeights {
     __nv_bfloat16* idx_k_norm_b = nullptr; // [128] LayerNorm bias
 };
 
+// Optional Plug-In BF16 K=5 MoE Adapter (36 trunk MoE layers, never applied to MTP)
+// Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+struct MoeAdapterWeights {
+    bool enabled   = false;
+    bool use_silu  = false;
+    int r_se_local = 0;
+    int r_lat      = 0;
+    LinearWeight se_w1_local;  // [r_se/tp, D] BF16 (row-sharded)
+    LinearWeight se_w2_local;  // [D, r_se/tp] BF16 (col-sharded; reduces with shared_out AR)
+    LinearWeight down_A;       // [r_lat, D] BF16 (replicated)
+    LinearWeight down_B;       // [L, r_lat] BF16 (replicated)
+    LinearWeight down_B_local; // [L/tp, r_lat] BF16 (zero-copy row slice into down_B)
+    LinearWeight up_A;         // [r_lat, L] BF16 (replicated)
+    LinearWeight up_B;         // [D, r_lat] BF16 (replicated)
+    LinearWeight up_B_local;   // [D/tp, r_lat] BF16 (zero-copy row slice into up_B)
+};
+
 // Per-layer Latent Shortcut MoE weights (28 main layers + 1 MTP layer)
 struct MoeLayerWeights {
+    bool is_mtp                        = false;   // true for MTP draft layer (keeps original top_k / routed_scale)
     __nv_bfloat16* shortcut_read_logit = nullptr; // [3] (main layers only; nullptr for MTP)
     __nv_bfloat16* shortcut_norm       = nullptr; // [3072]
     __nv_bfloat16* gate_weight         = nullptr; // [512, 3072] BF16 (compute in FP32)
+    void*          gate_p12_tiles      = nullptr; // Round 5: lossless 12-bit BF16 SoA for gate_weight
+    uint8_t*       gate_p12_meta       = nullptr;
+    uint8_t*       gate_p12r_ms        = nullptr; // Round 34 D1: lossless 12-bit row-contiguous BF16 for gate_weight shard
+    uint8_t*       gate_p12r_e4        = nullptr;
+    uint8_t*       gate_p12r_meta      = nullptr;
+    int            gate_p12r_row0      = 0;
+    int            gate_p12r_rows      = 0;
     float* router_biases               = nullptr; // [512] FP32
     LinearWeight routed_down_proj;                // [768, 3072]
     __nv_bfloat16* routed_norm         = nullptr; // [768]
@@ -183,8 +263,10 @@ struct MoeLayerWeights {
     MoeRoutedWeights experts;                     // 512 MXFP4 experts (768 <-> 4096)
     LinearWeight shared_w1;                       // [4096, 3072]
     LinearWeight shared_w2;                       // [3072, 4096]
+    LinearWeight shared_w2_peer;                  // Round 31 P1 (FITQ2 TP=2): complementary K-shard [5632, 3584] for owner shared W2
     LinearWeight shared_w1_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [7168, 5632] permanent Option-C INT8 shadow
     LinearWeight shared_w2_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [5632, 7168] permanent Option-C INT8 shadow
+    MoeAdapterWeights adapter;                    // Optional BF16 K=5 healing adapter (kept last for aggregate init)
 };
 
 // Per-layer Dense FFN weights (4 layers)
@@ -243,7 +325,9 @@ struct ModelWeights {
     RuntimeConfig rt;
     std::vector<BlockSpec> block_specs;
 
-    __nv_bfloat16* tok_embeddings       = nullptr; // [262144, 3072] BF16
+    __nv_bfloat16* tok_embeddings       = nullptr; // [262144, D] BF16 (nullptr when int8row is active)
+    uint8_t*       tok_embeddings_u8    = nullptr; // Optional FITQ2 int8row [262144, D] U8 (u - 128)
+    uint16_t*      tok_embeddings_scale = nullptr; // Optional FITQ2 int8row [262144] F16 per-row scale
     __nv_bfloat16* wide_readout_logit   = nullptr; // [3] BF16
     __nv_bfloat16* final_norm           = nullptr; // [3072] BF16
     LinearWeight lm_head;                          // [262144, 3072] BF16 or MXFP8 (exact target)
@@ -288,6 +372,8 @@ struct PrefixCheckpoint {
     __nv_bfloat16* last_hidden      = nullptr; // [3072] BF16 (6 KiB)
 };
 
+class PinnedUploadRing;
+
 // Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + Planar IndexPage Pool
 //   Physical pool layout:
 //     kv_base  : [9, page_capacity, 135168] uint8 (256 rows x 528 B per page)
@@ -308,6 +394,7 @@ struct KvPagePool {
     std::vector<uint32_t> refcount;
     std::vector<uint32_t> free_list;
     std::vector<std::vector<uint32_t>> slot_pages;
+    PinnedUploadRing* upload_ring = nullptr;
 
     void allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers = 9);
     void free_all();

@@ -73,5 +73,34 @@ int main() {
     assert(once.reached(100, 3, 100));
     for (int tok : {END, THINK, 100, 100, 100}) assert(!once.reached(tok, 4, 100));
 
+    // Speculative verify window: if the budget triggers mid-window (accepted < tau),
+    // only the emitted drafts (slots 0..accepted) may be committed before [/THINK].
+    {
+        nc::ThinkBudget spec;
+        spec.init(2, THINK, END, true);
+        const int verify_window[5] = {100, 100, 100, 100, 100};
+        const int tau = 4;
+        int generated = 1;  // verify_window[0] already emitted on prior step
+        int accepted = 0;
+        bool close_next = false;
+        std::vector<int> emitted;
+        for (int i = 0; i < tau; ++i) {
+            accepted++;
+            generated++;
+            emitted.push_back(verify_window[i + 1]);
+            if (spec.reached(verify_window[i + 1], generated, 100)) {
+                close_next = true;
+                break;
+            }
+        }
+        assert(close_next);
+        assert(accepted == 2 && accepted < tau);
+        const int last_slot = accepted;
+        const int committed_count = last_slot + 1;
+        // verify_window[0] (prior step) + accepted drafts (verify_window[1..accepted])
+        assert(committed_count == 3);
+        assert(static_cast<int>(emitted.size()) == accepted);
+    }
+
     return 0;
 }

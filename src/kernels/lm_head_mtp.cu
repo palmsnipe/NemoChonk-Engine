@@ -27,7 +27,7 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 // ============================================================================
 // 1. MTP Megatron Input Concat: [RMSNorm(embeds, norm_e), RMSNorm(hidden, norm_h)]
 // ============================================================================
-__global__ void mtp_concat_norms_kernel(
+__global__ void mtp_concat_norms_kernel_cutlass(
     const __nv_bfloat16* __restrict__ embeds,
     const __nv_bfloat16* __restrict__ hidden,
     const __nv_bfloat16* __restrict__ norm_e,
@@ -90,7 +90,7 @@ __global__ void mtp_concat_norms_kernel(
 //    Stage 1c: Radix top-K_short selection -> shortlist_ids[0..K_short-1]
 //    Stage 2 : Exact dot product on ONLY those K_short rows of full lm_head -> argmax!
 // ============================================================================
-__global__ void pca_project_h_kernel(
+__global__ void pca_project_h_kernel_cutlass(
     const __nv_bfloat16* __restrict__ h,
     const __nv_bfloat16* __restrict__ V_r, // [rank, dim]
     float* __restrict__ h_proj,            // [rank]
@@ -109,7 +109,7 @@ __global__ void pca_project_h_kernel(
     if (lane == 0) h_proj[r] = sum;
 }
 
-__global__ void pca_approx_scores_kernel(
+__global__ void pca_approx_scores_kernel_cutlass(
     const float* __restrict__ h_proj,      // [rank]
     const uint8_t* __restrict__ U_r_fp8,   // [vocab, rank]
     const float* __restrict__ U_r_scale,   // [vocab]
@@ -139,7 +139,7 @@ __device__ __forceinline__ uint32_t float_to_ord(float f) {
     return u ^ mask;
 }
 
-__global__ void pca_select_shortlist_kernel(
+__global__ void pca_select_shortlist_kernel_cutlass(
     const float* __restrict__ scores,
     int vocab_size,
     int32_t* __restrict__ shortlist_ids,
@@ -206,7 +206,7 @@ __global__ void pca_select_shortlist_kernel(
 }
 
 template <bool IS_MXFP8>
-__global__ void pca_exact_shortlist_eval_kernel(
+__global__ void pca_exact_shortlist_eval_kernel_cutlass(
     const __nv_bfloat16* __restrict__ h,           // [dim]
     const void* __restrict__ lm_data,              // [vocab, dim] BF16 or MXFP8
     const uint8_t* __restrict__ lm_scale,          // [vocab, dim/32] if MXFP8
@@ -259,7 +259,7 @@ __global__ void pca_exact_shortlist_eval_kernel(
     if (lane == 0) shortlist_logits[idx] = sum;
 }
 
-__global__ void argmax_shortlist_kernel(
+__global__ void argmax_shortlist_kernel_cutlass(
     const int32_t* __restrict__ shortlist_ids,
     const float* __restrict__ shortlist_logits,
     int K_short,
@@ -309,7 +309,7 @@ __global__ void argmax_shortlist_kernel(
 
 // Sample draft token from top-K_short exact logits (with temperature + min_p)
 // AND scatter its normalized draft probabilities into `draft_full_probs` [vocab_size] (zeroed beforehand!)
-__global__ void sample_shortlist_and_scatter_kernel(
+__global__ void sample_shortlist_and_scatter_kernel_cutlass(
     const int32_t* __restrict__ shortlist_ids,
     const float* __restrict__ shortlist_logits,
     int K_short,
@@ -402,7 +402,7 @@ __global__ void sample_shortlist_and_scatter_kernel(
 // Exact lossless speculative rejection sampling kernel (Leviathan et al. / Chen et al.)!
 // Accepts draft token d with probability min(1, p_target(d) / p_draft(d)).
 // On reject, draws exact replacement token from norm(max(0, p_target - p_draft))!
-__global__ void spec_verify_token_kernel(
+__global__ void spec_verify_token_kernel_cutlass(
     const float* __restrict__ logits,      // [vocab_size]
     const float* __restrict__ draft_probs, // [vocab_size]
     int32_t draft_token_val,
@@ -543,7 +543,7 @@ __global__ void spec_verify_token_kernel(
 // ============================================================================
 // 3. Exact Full-Vocab GPU Sampler (greedy OR temperature + min_p=0.005 + top_p)
 // ============================================================================
-__global__ void sample_token_kernel(
+__global__ void sample_token_kernel_cutlass(
     const float* __restrict__ logits,
     int vocab_size,
     float inv_temp,
@@ -702,7 +702,7 @@ __global__ void sample_token_kernel(
     }
 }
 
-__global__ void gather_indices_i32_kernel(
+__global__ void gather_indices_i32_kernel_cutlass(
     const int32_t* __restrict__ src,
     const int32_t* __restrict__ idx_map,
     int32_t* __restrict__ dst,
@@ -726,7 +726,7 @@ void launch_mtp_concat_norms(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    mtp_concat_norms_kernel<<<T, 256, 0, stream>>>(
+    mtp_concat_norms_kernel_cutlass<<<T, 256, 0, stream>>>(
         embeds, hidden, norm_e, norm_h, out_concat, T, D, eps);
 }
 
@@ -750,18 +750,18 @@ void launch_pca_draft_lm_head(
     // Stage 1a: h_proj = h @ V_r^T
     int warps_proj = 4;
     int grid_proj = (pca.rank + warps_proj - 1) / warps_proj;
-    pca_project_h_kernel<<<grid_proj, warps_proj * 32, 0, stream>>>(
+    pca_project_h_kernel_cutlass<<<grid_proj, warps_proj * 32, 0, stream>>>(
         h, pca.V_r, h_proj_scratch, pca.rank, pca.dim);
 
     // Stage 1b: approx_scores = U_r_fp8 @ h_proj
     int threads_s = 256;
     int grid_s = (pca.vocab_size + threads_s - 1) / threads_s;
-    pca_approx_scores_kernel<<<grid_s, threads_s, 0, stream>>>(
+    pca_approx_scores_kernel_cutlass<<<grid_s, threads_s, 0, stream>>>(
         h_proj_scratch, pca.U_r_fp8, pca.U_r_scale, approx_scores_scratch,
         pca.vocab_size, pca.rank);
 
     // Stage 1c: Top-K_short radix selection
-    pca_select_shortlist_kernel<<<1, 256, 0, stream>>>(
+    pca_select_shortlist_kernel_cutlass<<<1, 256, 0, stream>>>(
         approx_scores_scratch, pca.vocab_size, shortlist_ids_scratch, K_short);
 
     // Stage 2: Exact dot product ONLY on the K_short selected rows of lm_head!
@@ -771,23 +771,23 @@ void launch_pca_draft_lm_head(
         int warps_ev = 4;
         int grid_ev = (K_short + warps_ev - 1) / warps_ev;
         if (lm_head.mode == WeightQuantMode::MXFP8) {
-            pca_exact_shortlist_eval_kernel<true><<<grid_ev, warps_ev * 32, 0, stream>>>(
+            pca_exact_shortlist_eval_kernel_cutlass<true><<<grid_ev, warps_ev * 32, 0, stream>>>(
                 h, lm_head.data, lm_head.scale, shortlist_ids_scratch,
                 shortlist_logits_scratch, K_short, lm_head.K);
         } else {
-            pca_exact_shortlist_eval_kernel<false><<<grid_ev, warps_ev * 32, 0, stream>>>(
+            pca_exact_shortlist_eval_kernel_cutlass<false><<<grid_ev, warps_ev * 32, 0, stream>>>(
                 h, lm_head.data, nullptr, shortlist_ids_scratch,
                 shortlist_logits_scratch, K_short, lm_head.K);
         }
     }
 
     if (greedy || temperature <= 1e-6f || out_draft_full_probs == nullptr) {
-        argmax_shortlist_kernel<<<1, 256, 0, stream>>>(
+        argmax_shortlist_kernel_cutlass<<<1, 256, 0, stream>>>(
             shortlist_ids_scratch, shortlist_logits_scratch, K_short, out_draft_token);
     } else {
         NC_CUDA_CHECK(cudaMemsetAsync(
             out_draft_full_probs, 0, static_cast<size_t>(pca.vocab_size) * sizeof(float), stream));
-        sample_shortlist_and_scatter_kernel<<<1, 256, 0, stream>>>(
+        sample_shortlist_and_scatter_kernel_cutlass<<<1, 256, 0, stream>>>(
             shortlist_ids_scratch, shortlist_logits_scratch, K_short,
             1.0f / temperature, min_p, rng_seed, out_draft_token, out_draft_full_probs);
     }
@@ -805,7 +805,7 @@ void launch_spec_verify_token(
     int32_t* out_token_id,
     cudaStream_t stream)
 {
-    spec_verify_token_kernel<<<1, 256, 0, stream>>>(
+    spec_verify_token_kernel_cutlass<<<1, 256, 0, stream>>>(
         target_logits_f32, draft_probs_f32, draft_token, nullptr, vocab_size,
         1.0f / temperature, min_p, rng_seed, out_accepted, out_token_id);
 }
@@ -822,7 +822,7 @@ void launch_spec_verify_token_dev(
     int32_t* out_token_id,
     cudaStream_t stream)
 {
-    spec_verify_token_kernel<<<1, 256, 0, stream>>>(
+    spec_verify_token_kernel_cutlass<<<1, 256, 0, stream>>>(
         target_logits_f32, draft_probs_f32, 0, d_draft_token, vocab_size,
         1.0f / temperature, min_p, rng_seed, out_accepted, out_token_id);
 }
@@ -835,7 +835,7 @@ void launch_gather_draft_tokens(
     cudaStream_t stream)
 {
     if (B_d <= 0) return;
-    gather_indices_i32_kernel<<<1, 32, 0, stream>>>(d_verify_window, d_slot_offsets, d_tokens_out, B_d);
+    gather_indices_i32_kernel_cutlass<<<1, 32, 0, stream>>>(d_verify_window, d_slot_offsets, d_tokens_out, B_d);
 }
 
 void launch_pack_verify_tokens(
@@ -846,7 +846,7 @@ void launch_pack_verify_tokens(
     cudaStream_t stream)
 {
     if (total_rows <= 0) return;
-    gather_indices_i32_kernel<<<1, 32, 0, stream>>>(d_verify_window, d_pack_map, d_tokens_out, total_rows);
+    gather_indices_i32_kernel_cutlass<<<1, 32, 0, stream>>>(d_verify_window, d_pack_map, d_tokens_out, total_rows);
 }
 
 void launch_sample_token(
@@ -864,7 +864,7 @@ void launch_sample_token(
 {
     (void)top_p; // Mistral5 recommends top_p=1.0 + min_p=0.005 (exact min_p filtering applied in-kernel)
     float inv_temp = (greedy || temperature <= 1e-6f) ? 1.0f : (1.0f / temperature);
-    sample_token_kernel<<<1, 256, 0, stream>>>(
+    sample_token_kernel_cutlass<<<1, 256, 0, stream>>>(
         logits_f32, vocab_size, inv_temp, min_p, greedy || (temperature <= 1e-6f),
         rng_seed, out_token_id, out_token_prob, out_full_probs);
 }
@@ -964,7 +964,7 @@ __device__ __forceinline__ void warp_reduce_max_f32(float& val, int32_t& id) {
 // P0.2 Stage 1: Batched PCA Projection X[B_d, rank] = H[B_d, dim] @ V_r[rank, dim]^T
 // ----------------------------------------------------------------------------
 template <int B_D>
-__global__ void pca_project_h_batched_kernel(
+__global__ void pca_project_h_batched_kernel_cutlass(
     const __nv_bfloat16* __restrict__ h_batch, // [B_D, dim]
     const __nv_bfloat16* __restrict__ V_r,     // [rank, dim]
     float* __restrict__ h_proj,                // [B_D, 128] (stride 128)
@@ -1017,7 +1017,7 @@ __global__ void pca_project_h_batched_kernel(
 //   - Supports bijective strided-tile permutation (orig_v = r * num_tiles + tile)
 // ----------------------------------------------------------------------------
 template <int B_D, int TOP_PER_TILE>
-__global__ void pca_fused_shortlist_r64_kernel(
+__global__ void pca_fused_shortlist_r64_kernel_cutlass(
     const float* __restrict__ h_proj,       // [B_D, 128]
     const uint8_t* __restrict__ U_r_fp8,    // [num_tiles * 1024, 64]
     const float* __restrict__ U_r_scale,    // [num_tiles * 1024]
@@ -1176,7 +1176,7 @@ __global__ void pca_fused_shortlist_r64_kernel(
 //   - Width-8 warp butterfly reduce, ZERO stack, 0 spills, ~22.5 KiB SMEM at B_D=4!
 // ----------------------------------------------------------------------------
 template <int B_D, int TOP_PER_TILE>
-__global__ void pca_fused_shortlist_r128_kernel(
+__global__ void pca_fused_shortlist_r128_kernel_cutlass(
     const float* __restrict__ h_proj,       // [B_D, 128]
     const uint8_t* __restrict__ U_r_fp8,    // [num_tiles * 1024, 128]
     const float* __restrict__ U_r_scale,    // [num_tiles * 1024]
@@ -1335,8 +1335,8 @@ __global__ void pca_fused_shortlist_r128_kernel(
 //   - Streams 67.5 MiB U_r_fp8 ONCE across ALL B_D=1..4 lanes simultaneously (~0.27 ms/depth)
 //   - Width-16 warp butterfly reduce, ZERO stack, 0 spills, ~24.5 KiB SMEM at B_D=4!
 // ----------------------------------------------------------------------------
-template <int B_D, int TOP_PER_TILE>
-__global__ void pca_fused_shortlist_r256_kernel(
+template <int B_D, int TOP_PER_TILE, bool SWZ_SMEM = false>
+__global__ void pca_fused_shortlist_r256_kernel_cutlass(
     const float* __restrict__ h_proj,       // [B_D, 256]
     const uint8_t* __restrict__ U_r_fp8,    // [num_tiles * 1024, 256]
     const float* __restrict__ U_r_scale,    // [num_tiles * 1024]
@@ -1364,7 +1364,8 @@ __global__ void pca_fused_shortlist_r256_kernel(
     for (int idx = tid; idx < B_D * RANK; idx += blockDim.x) {
         int b = idx / RANK;
         int r = idx - b * RANK;
-        s_x[b][r] = h_proj[b * RANK + r];
+        int pr = SWZ_SMEM ? (r ^ (r >> 4)) : r;
+        s_x[b][pr] = h_proj[b * RANK + r];
     }
     __syncthreads();
 
@@ -1386,12 +1387,16 @@ __global__ void pca_fused_shortlist_r256_kernel(
         auto accum_u32 = [&](uint32_t word, int c) {
             float2 uf0 = decode_fp8x2_lm(static_cast<uint16_t>(word & 0xFFFFu));
             float2 uf1 = decode_fp8x2_lm(static_cast<uint16_t>(word >> 16));
+            int p0 = SWZ_SMEM ? ((c + 0) ^ ((c + 0) >> 4)) : (c + 0);
+            int p1 = SWZ_SMEM ? ((c + 1) ^ ((c + 1) >> 4)) : (c + 1);
+            int p2 = SWZ_SMEM ? ((c + 2) ^ ((c + 2) >> 4)) : (c + 2);
+            int p3 = SWZ_SMEM ? ((c + 3) ^ ((c + 3) >> 4)) : (c + 3);
             #pragma unroll
             for (int b = 0; b < B_D; ++b) {
-                acc[b] = fmaf(uf0.x, s_x[b][c    ], acc[b]);
-                acc[b] = fmaf(uf0.y, s_x[b][c + 1], acc[b]);
-                acc[b] = fmaf(uf1.x, s_x[b][c + 2], acc[b]);
-                acc[b] = fmaf(uf1.y, s_x[b][c + 3], acc[b]);
+                acc[b] = fmaf(uf0.x, s_x[b][p0], acc[b]);
+                acc[b] = fmaf(uf0.y, s_x[b][p1], acc[b]);
+                acc[b] = fmaf(uf1.x, s_x[b][p2], acc[b]);
+                acc[b] = fmaf(uf1.y, s_x[b][p3], acc[b]);
             }
         };
         accum_u32(u4.x, col_base +  0);
@@ -1490,11 +1495,183 @@ __global__ void pca_fused_shortlist_r256_kernel(
     }
 }
 
+// Round 4 Astra #3: Cross-group locality PCA-256 kernel for B_d=5..8.
+// Launches grid=(2, num_tiles) so both lane groups for the same 260 KiB vocab tile run adjacent on L2!
+template <int B_D0, int B_D1, int TOP_PER_TILE, bool SWZ_SMEM = true>
+__global__ void pca_fused_shortlist_r256_xgroup_kernel_cutlass(
+    const float* __restrict__ h_proj,       // [B_D0 + B_D1, 256]
+    const uint8_t* __restrict__ U_r_fp8,
+    const float* __restrict__ U_r_scale,
+    int32_t* __restrict__ shortlist_ids,    // [B_D0 + B_D1, num_tiles * TOP_PER_TILE]
+    int num_tiles,
+    bool strided_tiles)
+{
+    constexpr int MAX_B = (B_D0 > B_D1) ? B_D0 : B_D1;
+    constexpr int TILE_ROWS = 1024;
+    constexpr int RANK = 256;
+    constexpr int MERGE_N = 8 * TOP_PER_TILE;
+    constexpr int MERGE_PER_LANE = MERGE_N / 32;
+
+    int grp  = blockIdx.x; // 0 or 1
+    int tile = blockIdx.y; // 0..num_tiles-1
+    if (tile >= num_tiles) return;
+    int b0 = grp * B_D0;
+    int bc = (grp == 0) ? B_D0 : B_D1;
+
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float   s_x[MAX_B][RANK];
+    __shared__ float   s_scores[MAX_B][TILE_ROWS];
+    __shared__ float   s_cval[MAX_B][MERGE_N];
+    __shared__ int32_t s_cid[MAX_B][MERGE_N];
+
+    for (int idx = tid; idx < bc * RANK; idx += blockDim.x) {
+        int b = idx / RANK;
+        int r = idx - b * RANK;
+        int pr = SWZ_SMEM ? (r ^ (r >> 4)) : r;
+        s_x[b][pr] = h_proj[(b0 + b) * RANK + r];
+    }
+    __syncthreads();
+
+    int sub_row = tid >> 4;
+    int sub_col = tid & 15;
+    int col_base = sub_col * 16;
+
+    for (int it = 0; it < 64; ++it) {
+        int row = it * 16 + sub_row;
+        int64_t g_row = static_cast<int64_t>(tile) * TILE_ROWS + row;
+        const uint4* u_ptr = reinterpret_cast<const uint4*>(U_r_fp8 + g_row * RANK + col_base);
+        uint4 u4 = ld_cs_u4_lm(u_ptr);
+
+        float acc[MAX_B];
+        #pragma unroll
+        for (int b = 0; b < MAX_B; ++b) acc[b] = 0.0f;
+
+        auto accum_u32 = [&](uint32_t word, int c) {
+            float2 uf0 = decode_fp8x2_lm(static_cast<uint16_t>(word & 0xFFFFu));
+            float2 uf1 = decode_fp8x2_lm(static_cast<uint16_t>(word >> 16));
+            int p0 = SWZ_SMEM ? ((c + 0) ^ ((c + 0) >> 4)) : (c + 0);
+            int p1 = SWZ_SMEM ? ((c + 1) ^ ((c + 1) >> 4)) : (c + 1);
+            int p2 = SWZ_SMEM ? ((c + 2) ^ ((c + 2) >> 4)) : (c + 2);
+            int p3 = SWZ_SMEM ? ((c + 3) ^ ((c + 3) >> 4)) : (c + 3);
+            #pragma unroll
+            for (int b = 0; b < MAX_B; ++b) {
+                if (b < bc) {
+                    acc[b] = fmaf(uf0.x, s_x[b][p0], acc[b]);
+                    acc[b] = fmaf(uf0.y, s_x[b][p1], acc[b]);
+                    acc[b] = fmaf(uf1.x, s_x[b][p2], acc[b]);
+                    acc[b] = fmaf(uf1.y, s_x[b][p3], acc[b]);
+                }
+            }
+        };
+        accum_u32(u4.x, col_base +  0);
+        accum_u32(u4.y, col_base +  4);
+        accum_u32(u4.z, col_base +  8);
+        accum_u32(u4.w, col_base + 12);
+
+        #pragma unroll
+        for (int b = 0; b < MAX_B; ++b) {
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 8);
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 4);
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 2);
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 1);
+        }
+        if (sub_col == 0) {
+            float sc = U_r_scale[g_row];
+            #pragma unroll
+            for (int b = 0; b < MAX_B; ++b) {
+                if (b < bc) s_scores[b][row] = acc[b] * sc;
+            }
+        }
+    }
+    __syncthreads();
+
+    int w_row_base = warp * 128 + lane;
+    for (int b = 0; b < bc; ++b) {
+        float sv[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sv[j] = s_scores[b][w_row_base + j * 32];
+        for (int k = 0; k < TOP_PER_TILE; ++k) {
+            float bv = sv[0];
+            int bj = 0;
+            #pragma unroll
+            for (int j = 1; j < 4; ++j) {
+                if (sv[j] > bv) { bv = sv[j]; bj = j; }
+            }
+            int32_t bid = w_row_base + bj * 32;
+            float wv = bv;
+            int32_t wid = bid;
+            warp_reduce_max_f32(wv, wid);
+            if (lane == 0) {
+                s_cval[b][warp * TOP_PER_TILE + k] = wv;
+                s_cid[b][warp * TOP_PER_TILE + k]  = wid;
+            }
+            if (bid == wid) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (j == bj) sv[j] = -FLT_MAX;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < bc) {
+        int b = warp;
+        float mv[MERGE_PER_LANE];
+        int32_t mid[MERGE_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < MERGE_PER_LANE; ++j) {
+            int idx = lane + j * 32;
+            mv[j]  = s_cval[b][idx];
+            mid[j] = s_cid[b][idx];
+        }
+        int K_short = num_tiles * TOP_PER_TILE;
+        int32_t* dst = shortlist_ids + static_cast<int64_t>(b0 + b) * K_short + tile * TOP_PER_TILE;
+        for (int k = 0; k < TOP_PER_TILE; ++k) {
+            float bv = mv[0];
+            int32_t bid = mid[0];
+            int bj = 0;
+            #pragma unroll
+            for (int j = 1; j < MERGE_PER_LANE; ++j) {
+                if (mv[j] > bv || (mv[j] == bv && mid[j] < bid)) {
+                    bv = mv[j]; bid = mid[j]; bj = j;
+                }
+            }
+            float wv = bv;
+            int32_t wid = bid;
+            warp_reduce_max_f32(wv, wid);
+            if (lane == 0) {
+                int32_t orig_v = strided_tiles ? (wid * num_tiles + tile) : (tile * TILE_ROWS + wid);
+                dst[k] = orig_v;
+            }
+            if (bid == wid) {
+                #pragma unroll
+                for (int j = 0; j < MERGE_PER_LANE; ++j) {
+                    if (j == bj) mv[j] = -FLT_MAX;
+                }
+            }
+        }
+    }
+}
+
+static int g_pca_swz_xgrp_ovr = -1; // -1=env/default(1), 0=base, 1=swz+xgrp, 2=swz_only
+inline int get_pca_swz_xgrp() {
+    if (g_pca_swz_xgrp_ovr >= 0) return g_pca_swz_xgrp_ovr;
+    static const int v = []() {
+        const char* e = std::getenv("NC_PCA_SWZ_XGRP");
+        return e ? std::atoi(e) : 1;
+    }();
+    return v;
+}
+
 // Round 3 P1: Sharded TP=4 PCA-256 TILE_ROWS=512 Fused Shortlist Kernel (128 CTAs/rank on 65,536 rows)!
 //   - Half the SMEM of TILE_ROWS=1024 -> higher occupancy + 2 rows/lane warp top-K!
 //   - TOP_PER_TILE=4 -> K_local=512 (C=3..4); TOP_PER_TILE=8 -> K_local=1024 (C=1..2).
 template <int B_D, int TOP_PER_TILE>
-__global__ void pca_fused_shortlist_r256_tile512_kernel(
+__global__ void pca_fused_shortlist_r256_tile512_kernel_cutlass(
     const float* __restrict__ h_proj,       // [B_D, 256]
     const uint8_t* __restrict__ U_r_fp8,    // [num_tiles * 512, 256]
     const float* __restrict__ U_r_scale,    // [num_tiles * 512]
@@ -1643,7 +1820,7 @@ __global__ void pca_fused_shortlist_r256_tile512_kernel(
 //   Caches h[b, 0..dim-1] in 6 KiB SMEM shared across all 8 warps!
 // ----------------------------------------------------------------------------
 template <int MODE>
-__global__ void pca_rerank_batched_kernel(
+__global__ void pca_rerank_batched_kernel_cutlass(
     const __nv_bfloat16* __restrict__ h_batch,     // [B_d, dim]
     const void* __restrict__ lm_data,              // [vocab, dim] BF16/MXFP8 or [vocab, dim/2] INT4
     const uint8_t* __restrict__ lm_scale,          // UE8M0 or __nv_bfloat162 (scale, bias)
@@ -1800,7 +1977,7 @@ __global__ void pca_rerank_batched_kernel(
 // ----------------------------------------------------------------------------
 // P0.2 Stage 4: Finalize Sparse Draft Proposal (FP64 norm, compact, bitset, Philox sample)
 // ----------------------------------------------------------------------------
-__global__ void pca_finalize_sparse_draft_kernel(
+__global__ void pca_finalize_sparse_draft_kernel_cutlass(
     const int32_t* __restrict__ shortlist_ids,    // [B_d, K_short]
     const float* __restrict__ shortlist_logits,   // [B_d, K_short]
     int K_short,
@@ -1827,6 +2004,7 @@ __global__ void pca_finalize_sparse_draft_kernel(
     __shared__ double  s_dval[8];
     __shared__ int32_t s_didx[8];
     __shared__ int32_t s_cnt;
+    __shared__ double  s_inv_z;
 
     // 1. Max logit & argmax
     float mv = -FLT_MAX;
@@ -1892,13 +2070,13 @@ __global__ void pca_finalize_sparse_draft_kernel(
     if (tid == 0) {
         double tot = 0.0;
         for (int w = 0; w < 8; ++w) tot += s_dval[w];
-        s_dval[0] = tot;
+        s_inv_z = (tot > 0.0) ? (1.0 / tot) : 0.0;
         int32_t cnt = (s_cnt < SPARSE_DRAFT_MAX_K) ? s_cnt : SPARSE_DRAFT_MAX_K;
         arena_counts[d.prop_slot] = cnt;
     }
     __syncthreads();
 
-    double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
+    double inv_z = s_inv_z;
     int32_t cnt  = (s_cnt < SPARSE_DRAFT_MAX_K) ? s_cnt : SPARSE_DRAFT_MAX_K;
     __syncthreads(); // Ensure all warps finish reading s_dval[0] before warp 0 reuses s_dval[0] below.
 
@@ -1990,7 +2168,7 @@ __global__ void pca_finalize_sparse_draft_kernel(
 // ----------------------------------------------------------------------------
 // P0.1 Kernel 1: Parallel Tile Max & Argmax (grid(64, R), block(256))
 // ----------------------------------------------------------------------------
-__global__ void pv_k1_tile_max_kernel(
+__global__ void pv_k1_tile_max_kernel_cutlass(
     const float* __restrict__ logits_f32, // [R, V]
     int vocab_size,
     float* __restrict__ tile_max,         // [R, 64]
@@ -2037,7 +2215,7 @@ __global__ void pv_k1_tile_max_kernel(
 }
 
 // Helper for full-vocab lm_head_draft -> SparseDraftArena compaction (when PCA is disabled)
-__global__ void dense_draft_compact_kernel(
+__global__ void dense_draft_compact_kernel_cutlass(
     const float* __restrict__ logits_f32, // [B_d, V]
     int vocab_size,
     const DraftLaneDesc* __restrict__ descs,
@@ -2091,7 +2269,7 @@ __global__ void dense_draft_compact_kernel(
     }
 }
 
-__global__ void dense_draft_finalize_kernel(
+__global__ void dense_draft_finalize_kernel_cutlass(
     const DraftLaneDesc* __restrict__ descs,
     const float* __restrict__ tile_max,
     const int32_t* __restrict__ tile_argmax,
@@ -2148,6 +2326,7 @@ __global__ void dense_draft_finalize_kernel(
     __shared__ double  s_dval[8];
     __shared__ int32_t s_didx[8];
     __shared__ double  s_bp[8];
+    __shared__ double  s_inv_z;
 
     double local_z = 0.0;
     for (int m = tid; m < cnt; m += blockDim.x) {
@@ -2163,10 +2342,10 @@ __global__ void dense_draft_finalize_kernel(
     if (tid == 0) {
         double tot = 0.0;
         for (int w = 0; w < 8; ++w) tot += s_dval[w];
-        s_dval[0] = tot;
+        s_inv_z = (tot > 0.0) ? (1.0 / tot) : 0.0;
     }
     __syncthreads();
-    double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
+    double inv_z = s_inv_z;
     __syncthreads(); // Ensure all warps finish reading s_dval[0] before warp 0 reuses s_dval[0] below.
 
     double best_key = 1e300;
@@ -2216,7 +2395,7 @@ __global__ void dense_draft_finalize_kernel(
 //   grid(64, R), block(256)
 //   Gates exp, bitset lookup, and Philox strictly behind `if (z >= cutoff)`!
 // ----------------------------------------------------------------------------
-__global__ void pv_k2_norm_race_kernel(
+__global__ void pv_k2_norm_race_kernel_cutlass(
     const float* __restrict__ logits_f32,          // [R, V]
     int vocab_size,
     const ParallelVerifyRowDesc* __restrict__ rdescs,
@@ -2340,7 +2519,7 @@ __global__ void pv_k2_norm_race_kernel(
 //   grid(B), block(256)
 //   Outputs exact `out_accepted[b]` (tau in 0..k) and `out_next_tok[b]`!
 // ----------------------------------------------------------------------------
-__global__ void pv_k3_block_verify_kernel(
+__global__ void pv_k3_block_verify_kernel_cutlass(
     const float* __restrict__ logits_f32,            // [R, V]
     int vocab_size,
     const ParallelVerifyLaneDesc* __restrict__ ldescs, // [B]
@@ -2360,7 +2539,8 @@ __global__ void pv_k3_block_verify_kernel(
     float*   __restrict__ out_sw,                    // optional [B * sw_stride] exact s_w[1..sw_stride] (-1.0f if unattempted)
     PvOracleStats* __restrict__ out_oracle,          // optional [B] Round 4 Step 0 counterfactual oracle stats
     int use_block_verify,
-    int sw_stride)
+    int sw_stride,
+    float*   __restrict__ out_sw_rb = nullptr)       // optional [B * sw_stride] exact E[w_{j+1}]=w_j-D_j (-1.0f if unavailable)
 {
     int b    = blockIdx.x;
     int tid  = threadIdx.x;
@@ -2448,6 +2628,9 @@ __global__ void pv_k3_block_verify_kernel(
                     out_sw[b * sw_stride + d] = (d < k) ? ((d < tau) ? 1.0f : 0.0f) : -1.0f;
                 }
             }
+            if (out_sw_rb != nullptr) {
+                for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f;
+            }
             if (out_oracle != nullptr) {
                 PvOracleStats os{};
                 os.w1 = (0 < k) ? ((0 < tau) ? 1.0f : 0.0f) : -1.0f;
@@ -2467,6 +2650,9 @@ __global__ void pv_k3_block_verify_kernel(
             out_next_tok[b] = (s_out_id[0] >= 0) ? s_out_id[0] : s_argmax[0];
             if (out_sw != nullptr) {
                 for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = -1.0f;
+            }
+            if (out_sw_rb != nullptr) {
+                for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f;
             }
             if (out_oracle != nullptr) {
                 PvOracleStats os{};
@@ -2515,6 +2701,9 @@ __global__ void pv_k3_block_verify_kernel(
             for (int d = 0; d < sw_stride; ++d) {
                 out_sw[b * sw_stride + d] = (d < k) ? static_cast<float>(s_w[d + 1]) : -1.0f;
             }
+        }
+        if (out_sw_rb != nullptr) {
+            for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f;
         }
     }
     __syncthreads();
@@ -2579,7 +2768,12 @@ __global__ void pv_k3_block_verify_kernel(
                     double tot = 0.0;
                     for (int w = 0; w < 8; ++w) tot += s_red[w];
                     s_din[j]  = tot;
-                    s_dout[j] = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                    double dout_j = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                    s_dout[j] = dout_j;
+                    if (out_sw_rb != nullptr && j < sw_stride) {
+                        double rb_next = wj - (tot + dout_j);
+                        out_sw_rb[b * sw_stride + j] = static_cast<float>(rb_next > 0.0 ? (rb_next < wj ? rb_next : wj) : 0.0);
+                    }
                 }
                 if (do_oracle) {
                     // Warp-reduce max_diff and top-2 (q, id, p) across 8 warps -> thread 0
@@ -2823,7 +3017,7 @@ __global__ void pv_k3_block_verify_kernel(
 }
 
 // Standalone fast parallel single-row finalizer (for prefill 1st token / k=0)
-__global__ void pv_sample_one_k2_kernel(
+__global__ void pv_sample_one_k2_kernel_cutlass(
     const float* __restrict__ logits_f32,
     int vocab_size,
     float temperature,
@@ -2893,7 +3087,7 @@ __global__ void pv_sample_one_k2_kernel(
     }
 }
 
-__global__ void pv_sample_one_k3_kernel(
+__global__ void pv_sample_one_k3_kernel_cutlass(
     bool greedy,
     const float* __restrict__ tile_max,
     const int32_t* __restrict__ tile_argmax,
@@ -2934,6 +3128,10 @@ __global__ void pv_sample_one_k3_kernel(
 
 } // namespace
 
+void set_pca_swz_xgrp_override(int mode) {
+    g_pca_swz_xgrp_ovr = mode;
+}
+
 void launch_pca_draft_batched(
     const __nv_bfloat16* h_batch,
     int B_d,
@@ -2952,8 +3150,72 @@ void launch_pca_draft_batched(
     if (B_d <= 0 || B_d > 16) return;
     const int num_tiles = pca.vocab_size / 1024;
     const bool use_top16 = (K_short >= num_tiles * 16) && (num_tiles * 16 <= SPARSE_DRAFT_MAX_K);
-    const int top_per_tile = use_top16 ? 16 : 8;
+    const bool use_top4  = (pca.rank == 256) && (K_short > 0) && (K_short <= num_tiles * 4);
+    const int top_per_tile = use_top16 ? 16 : (use_top4 ? 4 : 8);
     const int eff_K = num_tiles * top_per_tile;
+    const int swz_mode = get_pca_swz_xgrp();
+
+    // Round 4 Astra #3: For B_d=5..8 on rank-256, project both groups first and launch ONE
+    // cross-group grid=(2, num_tiles) shortlist kernel so both groups hit L2 on each 260 KiB tile!
+    if (swz_mode == 1 && pca.rank == 256 && B_d >= 5 && B_d <= 8) {
+        int proj_grid = (pca.rank + 3) / 4;
+        const int bc1 = B_d - 4;
+        pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(
+            h_batch, pca.V_r, d_pca_h_proj, pca.rank, pca.dim);
+        if (bc1 == 1)      pca_project_h_batched_kernel_cutlass<1><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
+        else if (bc1 == 2) pca_project_h_batched_kernel_cutlass<2><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
+        else if (bc1 == 3) pca_project_h_batched_kernel_cutlass<3><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
+        else               pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
+
+        dim3 xg(2, num_tiles);
+        if (top_per_tile == 16) {
+            if (bc1 == 1)      pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 1, 16, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (bc1 == 2) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 2, 16, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (bc1 == 3) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 3, 16, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else               pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 4, 16, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+        } else if (top_per_tile == 4) {
+            if (bc1 == 1)      pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 1, 4, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (bc1 == 2) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 2, 4, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (bc1 == 3) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 3, 4, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else               pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 4, 4, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+        } else {
+            if (bc1 == 1)      pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 1, 8, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (bc1 == 2) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 2, 8, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (bc1 == 3) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 3, 8, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else               pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 4, 8, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+        }
+
+        for (int b0 = 0; b0 < B_d; b0 += 4) {
+            const int bc = (B_d - b0 >= 4) ? 4 : (B_d - b0);
+            const __nv_bfloat16* h_sub = h_batch + static_cast<size_t>(b0) * pca.dim;
+            const DraftLaneDesc* dd_sub = d_draft_descs + b0;
+            int32_t* ids_sub = d_pca_short_ids + static_cast<size_t>(b0) * eff_K;
+            float* logits_sub = d_pca_short_logits + static_cast<size_t>(b0) * eff_K;
+            DraftRowStats* stats_sub = out_stats ? (out_stats + b0) : nullptr;
+            if (lm_head.mode == WeightQuantMode::FITQ2) {
+                launch_fitq_pca_rerank(h_sub, lm_head, ids_sub, logits_sub, bc, eff_K, stream);
+            } else {
+                dim3 rerank_grid((eff_K + 7) / 8, bc);
+                if (lm_head.mode == WeightQuantMode::MXFP8) {
+                    pca_rerank_batched_kernel_cutlass<1><<<rerank_grid, 256, 0, stream>>>(
+                        h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
+                } else if (lm_head.mode == WeightQuantMode::INT4_G32) {
+                    pca_rerank_batched_kernel_cutlass<2><<<rerank_grid, 256, 0, stream>>>(
+                        h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
+                } else if (lm_head.mode == WeightQuantMode::INT4_G16) {
+                    pca_rerank_batched_kernel_cutlass<3><<<rerank_grid, 256, 0, stream>>>(
+                        h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
+                } else {
+                    pca_rerank_batched_kernel_cutlass<0><<<rerank_grid, 256, 0, stream>>>(
+                        h_sub, lm_head.data, nullptr, ids_sub, logits_sub, eff_K, lm_head.K);
+                }
+            }
+            pca_finalize_sparse_draft_kernel_cutlass<<<bc, 256, 0, stream>>>(
+                ids_sub, logits_sub, eff_K, dd_sub,
+                arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, stats_sub);
+        }
+        return;
+    }
 
     // Chunk in groups of up to 4 lanes so B_d=5..16 (e.g. C=8 K=1) run 100% natively with 0 extra regs/spills!
     for (int b0 = 0; b0 < B_d; b0 += 4) {
@@ -2967,47 +3229,71 @@ void launch_pca_draft_batched(
 
         // Stage 1: Project [bc, dim] @ V_r^T -> [bc, rank]
         int proj_grid = (pca.rank + 3) / 4;
-        if (bc == 1)      pca_project_h_batched_kernel<1><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
-        else if (bc == 2) pca_project_h_batched_kernel<2><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
-        else if (bc == 3) pca_project_h_batched_kernel<3><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
-        else              pca_project_h_batched_kernel<4><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        if (bc == 1)      pca_project_h_batched_kernel_cutlass<1><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else if (bc == 2) pca_project_h_batched_kernel_cutlass<2><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else if (bc == 3) pca_project_h_batched_kernel_cutlass<3><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else              pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
 
-        // Stage 2: Fused U_r_fp8 GEMV + Per-Tile Top-(8|16) across all bc lanes simultaneously!
+        // Stage 2: Fused U_r_fp8 GEMV + Per-Tile Top-(4|8|16) across all bc lanes simultaneously!
         if (pca.rank == 256) {
-            if (top_per_tile == 16) {
-                if (bc == 1)      pca_fused_shortlist_r256_kernel<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r256_kernel<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r256_kernel<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r256_kernel<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+            if (swz_mode != 0) {
+                if (top_per_tile == 16) {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 16, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 16, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 16, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 16, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                } else if (top_per_tile == 4) {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 4, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 4, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 4, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 4, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                } else {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 8, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 8, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 8, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 8, true><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                }
             } else {
-                if (bc == 1)      pca_fused_shortlist_r256_kernel<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r256_kernel<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r256_kernel<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r256_kernel<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (top_per_tile == 16) {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 16, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 16, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 16, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 16, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                } else if (top_per_tile == 4) {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 4, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 4, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 4, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 4, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                } else {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 8, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 8, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 8, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 8, false><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                }
             }
         } else if (pca.rank == 128) {
             if (top_per_tile == 16) {
-                if (bc == 1)      pca_fused_shortlist_r128_kernel<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r128_kernel<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r128_kernel<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r128_kernel<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r128_kernel_cutlass<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r128_kernel_cutlass<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r128_kernel_cutlass<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r128_kernel_cutlass<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             } else {
-                if (bc == 1)      pca_fused_shortlist_r128_kernel<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r128_kernel<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r128_kernel<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r128_kernel<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r128_kernel_cutlass<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r128_kernel_cutlass<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r128_kernel_cutlass<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r128_kernel_cutlass<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             }
         } else {
             if (top_per_tile == 16) {
-                if (bc == 1)      pca_fused_shortlist_r64_kernel<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r64_kernel<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r64_kernel<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r64_kernel<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r64_kernel_cutlass<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r64_kernel_cutlass<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r64_kernel_cutlass<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r64_kernel_cutlass<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             } else {
-                if (bc == 1)      pca_fused_shortlist_r64_kernel<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r64_kernel<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r64_kernel<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r64_kernel<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r64_kernel_cutlass<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r64_kernel_cutlass<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r64_kernel_cutlass<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r64_kernel_cutlass<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             }
         }
 
@@ -3017,22 +3303,22 @@ void launch_pca_draft_batched(
         } else {
             dim3 rerank_grid((eff_K + 7) / 8, bc);
             if (lm_head.mode == WeightQuantMode::MXFP8) {
-                pca_rerank_batched_kernel<1><<<rerank_grid, 256, 0, stream>>>(
+                pca_rerank_batched_kernel_cutlass<1><<<rerank_grid, 256, 0, stream>>>(
                     h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
             } else if (lm_head.mode == WeightQuantMode::INT4_G32) {
-                pca_rerank_batched_kernel<2><<<rerank_grid, 256, 0, stream>>>(
+                pca_rerank_batched_kernel_cutlass<2><<<rerank_grid, 256, 0, stream>>>(
                     h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
             } else if (lm_head.mode == WeightQuantMode::INT4_G16) {
-                pca_rerank_batched_kernel<3><<<rerank_grid, 256, 0, stream>>>(
+                pca_rerank_batched_kernel_cutlass<3><<<rerank_grid, 256, 0, stream>>>(
                     h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
             } else {
-                pca_rerank_batched_kernel<0><<<rerank_grid, 256, 0, stream>>>(
+                pca_rerank_batched_kernel_cutlass<0><<<rerank_grid, 256, 0, stream>>>(
                     h_sub, lm_head.data, nullptr, ids_sub, logits_sub, eff_K, lm_head.K);
             }
         }
 
         // Stage 4: Finalize sparse (id, q) + 32 KiB bitset + Philox draft sample (+ optional DraftRowStats)!
-        pca_finalize_sparse_draft_kernel<<<bc, 256, 0, stream>>>(
+        pca_finalize_sparse_draft_kernel_cutlass<<<bc, 256, 0, stream>>>(
             ids_sub, logits_sub, eff_K, dd_sub,
             arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, stats_sub);
     }
@@ -3049,12 +3335,12 @@ void launch_dense_logits_to_sparse_draft(
 {
     if (B_d <= 0) return;
     dim3 g(PARALLEL_VERIFY_TILES, B_d);
-    pv_k1_tile_max_kernel<<<g, 256, 0, stream>>>(
+    pv_k1_tile_max_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_f32, vocab_size, pv_scratch.tile_max, pv_scratch.tile_argmax);
-    dense_draft_compact_kernel<<<g, 256, 0, stream>>>(
+    dense_draft_compact_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_f32, vocab_size, d_draft_descs, pv_scratch.tile_max,
         arena.ids, arena.probs, arena.counts);
-    dense_draft_finalize_kernel<<<B_d, 256, 0, stream>>>(
+    dense_draft_finalize_kernel_cutlass<<<B_d, 256, 0, stream>>>(
         d_draft_descs, pv_scratch.tile_max, pv_scratch.tile_argmax,
         arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window);
 }
@@ -3073,23 +3359,24 @@ void launch_parallel_block_verify(
     cudaStream_t stream,
     float* out_sw,
     PvOracleStats* out_oracle,
-    int sw_stride)
+    int sw_stride,
+    float* out_sw_rb)
 {
     if (R <= 0 || B <= 0) return;
     dim3 g(PARALLEL_VERIFY_TILES, R);
-    pv_k1_tile_max_kernel<<<g, 256, 0, stream>>>(
+    pv_k1_tile_max_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_f32, vocab_size, pv_scratch.tile_max, pv_scratch.tile_argmax);
-    pv_k2_norm_race_kernel<<<g, 256, 0, stream>>>(
+    pv_k2_norm_race_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_f32, vocab_size, d_row_descs, arena.bitsets, d_verify_window,
         pv_scratch.tile_max, pv_scratch.tile_z_in, pv_scratch.tile_z_out,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id);
-    pv_k3_block_verify_kernel<<<B, 256, 0, stream>>>(
+    pv_k3_block_verify_kernel_cutlass<<<B, 256, 0, stream>>>(
         logits_f32, vocab_size, d_lane_descs,
         arena.ids, arena.probs, arena.counts, arena.sampled_q, d_verify_window,
         pv_scratch.tile_max, pv_scratch.tile_argmax,
         pv_scratch.tile_z_in, pv_scratch.tile_z_out,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id,
-        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride);
+        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride, out_sw_rb);
 }
 
 void launch_parallel_sample_one(
@@ -3106,21 +3393,21 @@ void launch_parallel_sample_one(
 {
     bool is_greedy = greedy || (temperature <= 1e-6f);
     dim3 g(PARALLEL_VERIFY_TILES, 1);
-    pv_k1_tile_max_kernel<<<g, 256, 0, stream>>>(
+    pv_k1_tile_max_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_f32, vocab_size, pv_scratch.tile_max, pv_scratch.tile_argmax);
     if (!is_greedy) {
-        pv_sample_one_k2_kernel<<<PARALLEL_VERIFY_TILES, 256, 0, stream>>>(
+        pv_sample_one_k2_kernel_cutlass<<<PARALLEL_VERIFY_TILES, 256, 0, stream>>>(
             logits_f32, vocab_size, temperature, min_p, rng_key, rng_step,
             pv_scratch.tile_max, pv_scratch.tile_best_key, pv_scratch.tile_best_id);
     }
-    pv_sample_one_k3_kernel<<<1, 64, 0, stream>>>(
+    pv_sample_one_k3_kernel_cutlass<<<1, 64, 0, stream>>>(
         is_greedy, pv_scratch.tile_max, pv_scratch.tile_argmax,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id, out_token_id);
 }
 
 namespace {
 
-__global__ void scatter_greedy_draft_tokens_kernel(
+__global__ void scatter_greedy_draft_tokens_kernel_cutlass(
     const int32_t* __restrict__ d_argmax,
     int B_d,
     const DraftLaneDesc* __restrict__ descs,
@@ -3132,7 +3419,7 @@ __global__ void scatter_greedy_draft_tokens_kernel(
     }
 }
 
-__global__ void greedy_verify_from_argmax_kernel(
+__global__ void greedy_verify_from_argmax_kernel_cutlass(
     const int32_t* __restrict__ d_argmax,
     int B,
     const ParallelVerifyLaneDesc* __restrict__ lane_descs,
@@ -3184,7 +3471,7 @@ void launch_scatter_greedy_draft_tokens(
     cudaStream_t stream)
 {
     if (B_d <= 0) return;
-    scatter_greedy_draft_tokens_kernel<<<1, 32, 0, stream>>>(d_argmax, B_d, d_draft_descs, d_verify_window);
+    scatter_greedy_draft_tokens_kernel_cutlass<<<1, 32, 0, stream>>>(d_argmax, B_d, d_draft_descs, d_verify_window);
 }
 
 void launch_greedy_verify_from_argmax(
@@ -3200,7 +3487,7 @@ void launch_greedy_verify_from_argmax(
     int sw_stride)
 {
     if (B <= 0) return;
-    greedy_verify_from_argmax_kernel<<<1, 32, 0, stream>>>(
+    greedy_verify_from_argmax_kernel_cutlass<<<1, 32, 0, stream>>>(
         d_argmax, B, d_lane_descs, d_verify_window, out_accepted, out_next_tok, out_sw, out_oracle, sw_stride);
 }
 
@@ -3209,7 +3496,7 @@ void launch_greedy_verify_from_argmax(
 // ============================================================================
 namespace {
 
-__global__ void dist_draft_local_compact_kernel(
+__global__ void dist_draft_local_compact_kernel_cutlass(
     const float* __restrict__ logits_local_f32,
     int cols_local, int global_col_offset, int max_local_k,
     const DraftLaneDesc* __restrict__ descs,
@@ -3249,7 +3536,7 @@ __global__ void dist_draft_local_compact_kernel(
     }
 }
 
-__global__ void dist_draft_finalize_kernel(
+__global__ void dist_draft_finalize_kernel_cutlass(
     const DraftLaneDesc* __restrict__ descs,
     const float* __restrict__ tile_max,
     const int32_t* __restrict__ tile_argmax,
@@ -3289,6 +3576,7 @@ __global__ void dist_draft_finalize_kernel(
     __shared__ double  s_dval[8];
     __shared__ int32_t s_didx[8];
     __shared__ double  s_bp[8];
+    __shared__ double  s_inv_z;
 
     double local_z = 0.0;
     for (int m = tid; m < cnt; m += blockDim.x) {
@@ -3304,10 +3592,10 @@ __global__ void dist_draft_finalize_kernel(
     if (tid == 0) {
         double tot = 0.0;
         for (int w = 0; w < 8; ++w) tot += s_dval[w];
-        s_dval[0] = tot;
+        s_inv_z = (tot > 0.0) ? (1.0 / tot) : 0.0;
     }
     __syncthreads();
-    double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
+    double inv_z = s_inv_z;
     __syncthreads(); // Ensure all warps finish reading s_dval[0] before warp 0 reuses s_dval[0] below.
 
     double best_key = 1e300;
@@ -3353,7 +3641,7 @@ __global__ void dist_draft_finalize_kernel(
 }
 
 // Round 3 P1: Pack local exact-MXFP8 reranked candidates into RdmaSparsePair[] for 1-hop AllGather!
-__global__ void pca_dist_pack_pairs_kernel(
+__global__ void pca_dist_pack_pairs_kernel_cutlass(
     const int32_t* __restrict__ short_ids,     // [B_d, K_local] local indices [0..vocab_local-1]
     const float* __restrict__ short_logits,    // [B_d, K_local] exact MXFP8/FITQ2 FP32 logits
     int K_local, int vocab_row0,
@@ -3470,7 +3758,7 @@ __global__ void pca_dist_pack_pairs_kernel(
 
 // Round 3 P1: Single-Hop Global PCA Draft Finalizer (global max + global min_p cutoff + race-free
 // compaction BEFORE populating arena.bitsets + exact FP64 softmax + Philox sampling!)
-__global__ void dist_pca_draft_finalize_kernel(
+__global__ void dist_pca_draft_finalize_kernel_cutlass(
     const DraftLaneDesc* __restrict__ descs,
     int32_t* __restrict__ arena_ids,
     double*  __restrict__ arena_probs,
@@ -3506,6 +3794,9 @@ __global__ void dist_pca_draft_finalize_kernel(
     double*  out_probs = arena_probs + static_cast<int64_t>(eff_slot) * SPARSE_DRAFT_MAX_K;
 
     __shared__ double   s_dval[8];
+    __shared__ double   s_gmax_d;
+    __shared__ double   s_inv_z;
+    __shared__ int32_t  s_tot_keep;
     __shared__ int32_t  s_didx[8];
     __shared__ double   s_bp[8];
     __shared__ uint32_t s_surv_bits[128]; // 4096 bits = 512 B SMEM
@@ -3532,12 +3823,12 @@ __global__ void dist_pca_draft_finalize_kernel(
         for (int w = 1; w < 8; ++w) {
             if (s_dval[w] > fv || (s_dval[w] == fv && s_didx[w] < fi)) { fv = s_dval[w]; fi = s_didx[w]; }
         }
-        s_dval[0] = fv;
+        s_gmax_d = fv;
         s_didx[0] = fi;
     }
     __syncthreads();
 
-    const double  gmax    = s_dval[0];
+    const double  gmax    = s_gmax_d;
     const int32_t gargmax = s_didx[0];
 
     if (!is_stoch) {
@@ -3579,11 +3870,11 @@ __global__ void dist_pca_draft_finalize_kernel(
         double tot_z = 0.0;
         for (int w = 0; w < 8; ++w) tot_z += s_dval[w];
         double inv_z = (tot_z > 0.0) ? (1.0 / tot_z) : 0.0;
-        s_dval[0] = inv_z;
+        s_inv_z = inv_z;
 
         int tot_keep = 0;
         for (int wi = 0; wi < n_words; ++wi) tot_keep += __popc(s_surv_bits[wi]);
-        s_didx[0] = tot_keep;
+        s_tot_keep = tot_keep;
 
         if (tot_keep < raw_cnt) {
             int dst = 0;
@@ -3608,8 +3899,8 @@ __global__ void dist_pca_draft_finalize_kernel(
     }
     __syncthreads();
 
-    const int    cnt   = s_didx[0];
-    const double inv_z = s_dval[0];
+    const int    cnt   = s_tot_keep;
+    const double inv_z = s_inv_z;
     __syncthreads(); // Ensure all warps finish reading s_didx[0]/s_dval[0] before warp 0 reuses them below.
     if (cnt == raw_cnt) {
         for (int m = tid; m < cnt; m += blockDim.x) {
@@ -3677,7 +3968,7 @@ __global__ void dist_pca_draft_finalize_kernel(
 }
 
 // Local 16-tile pv_k2 on each rank's [R, cols_local] shard using exact global gmax (handles ALL min_p >= 0!)
-__global__ void dist_pv_k2_local_kernel(
+__global__ void dist_pv_k2_local_kernel_cutlass(
     const float* __restrict__ logits_local_f32,
     int cols_local, int global_col_offset,
     const ParallelVerifyRowDesc* __restrict__ rdescs,
@@ -3791,7 +4082,7 @@ __global__ void dist_pv_k2_local_kernel(
     }
 }
 
-__global__ void dist_pv_pack_local_kernel(
+__global__ void dist_pv_pack_local_kernel_cutlass(
     const float* __restrict__ logits_local_f32,
     int cols_local, int global_col_offset, int max_pairs_cap,
     const ParallelVerifyRowDesc* __restrict__ rdescs,
@@ -3852,7 +4143,7 @@ __global__ void dist_pv_pack_local_kernel(
 }
 
 // Rank-0 K3 Block Verifier reading ONLY 4-rank summaries + gathered sparse target logits (ZERO 3 MiB logit buffer!)
-__global__ void dist_pv_k3_block_verify_kernel(
+__global__ void dist_pv_k3_block_verify_kernel_cutlass(
     int world,
     const ParallelVerifyLaneDesc* __restrict__ ldescs,
     const int32_t* __restrict__ arena_ids,
@@ -3873,7 +4164,8 @@ __global__ void dist_pv_k3_block_verify_kernel(
     float*   __restrict__ out_sw,
     PvOracleStats* __restrict__ out_oracle,
     int use_block_verify,
-    int sw_stride)
+    int sw_stride,
+    float*   __restrict__ out_sw_rb = nullptr)
 {
     int b    = blockIdx.x;
     int tid  = threadIdx.x;
@@ -3930,6 +4222,9 @@ __global__ void dist_pv_k3_block_verify_kernel(
             if (out_sw != nullptr) {
                 for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = (d < k) ? ((d < tau) ? 1.0f : 0.0f) : -1.0f;
             }
+            if (out_sw_rb != nullptr) {
+                for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f;
+            }
             if (out_oracle != nullptr) {
                 PvOracleStats os{};
                 os.w1 = (0 < k) ? ((0 < tau) ? 1.0f : 0.0f) : -1.0f;
@@ -3947,6 +4242,7 @@ __global__ void dist_pv_k3_block_verify_kernel(
             out_accepted[b] = 0;
             out_next_tok[b] = (s_out_id[0] >= 0) ? s_out_id[0] : s_argmax[0];
             if (out_sw != nullptr) { for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = -1.0f; }
+            if (out_sw_rb != nullptr) { for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f; }
             if (out_oracle != nullptr) { PvOracleStats os{}; os.w1 = -1.0f; os.w2 = -1.0f; os.w3 = -1.0f; os.d0 = -1.0f; out_oracle[b] = os; }
         }
         return;
@@ -3983,6 +4279,9 @@ __global__ void dist_pv_k3_block_verify_kernel(
         }
         if (out_sw != nullptr) {
             for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = (d < k) ? static_cast<float>(s_w[d + 1]) : -1.0f;
+        }
+        if (out_sw_rb != nullptr) {
+            for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f;
         }
     }
     __syncthreads();
@@ -4046,7 +4345,12 @@ __global__ void dist_pv_k3_block_verify_kernel(
                     double tot = 0.0;
                     for (int w = 0; w < 8; ++w) tot += s_red[w];
                     s_din[j]  = tot;
-                    s_dout[j] = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                    double dout_j = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                    s_dout[j] = dout_j;
+                    if (out_sw_rb != nullptr && j < sw_stride) {
+                        double rb_next = wj - (tot + dout_j);
+                        out_sw_rb[b * sw_stride + j] = static_cast<float>(rb_next > 0.0 ? (rb_next < wj ? rb_next : wj) : 0.0);
+                    }
                 }
                 if (do_oracle) {
                     __shared__ double  s_omd[8];
@@ -4244,7 +4548,7 @@ void launch_dist_draft_local_compact(
     if (B_d <= 0) return;
     cudaMemsetAsync(out_local_cnts, 0, static_cast<size_t>(B_d) * sizeof(int32_t), stream);
     dim3 g(32, B_d);
-    dist_draft_local_compact_kernel<<<g, 256, 0, stream>>>(
+    dist_draft_local_compact_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_local_f32, cols_local, global_col_offset, max_local_k,
         d_draft_descs, tile_max, out_local_pairs, out_local_cnts, out_row_prop_slots);
 }
@@ -4259,7 +4563,7 @@ void launch_dist_draft_finalize(
     cudaStream_t stream)
 {
     if (B_d <= 0) return;
-    dist_draft_finalize_kernel<<<B_d, 256, 0, stream>>>(
+    dist_draft_finalize_kernel_cutlass<<<B_d, 256, 0, stream>>>(
         d_draft_descs, tile_max, tile_argmax,
         arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window);
 }
@@ -4295,34 +4599,39 @@ void launch_pca_draft_dist_local(
         float*   logits_sub = d_pca_short_logits + static_cast<size_t>(b0) * eff_K;
 
         int proj_grid = (pca.rank + 3) / 4;
-        if (bc == 1)      pca_project_h_batched_kernel<1><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
-        else if (bc == 2) pca_project_h_batched_kernel<2><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
-        else if (bc == 3) pca_project_h_batched_kernel<3><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
-        else              pca_project_h_batched_kernel<4><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        if (bc == 1)      pca_project_h_batched_kernel_cutlass<1><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else if (bc == 2) pca_project_h_batched_kernel_cutlass<2><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else if (bc == 3) pca_project_h_batched_kernel_cutlass<3><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else              pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
 
         if (tile_rows == 512) {
             if (top_per_tile == 8) {
-                if (bc == 1)      pca_fused_shortlist_r256_tile512_kernel<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r256_tile512_kernel<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r256_tile512_kernel<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r256_tile512_kernel<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r256_tile512_kernel_cutlass<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_tile512_kernel_cutlass<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_tile512_kernel_cutlass<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_tile512_kernel_cutlass<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             } else {
-                if (bc == 1)      pca_fused_shortlist_r256_tile512_kernel<1, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r256_tile512_kernel<2, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r256_tile512_kernel<3, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r256_tile512_kernel<4, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r256_tile512_kernel_cutlass<1, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_tile512_kernel_cutlass<2, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_tile512_kernel_cutlass<3, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_tile512_kernel_cutlass<4, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             }
         } else {
             if (top_per_tile == 16) {
-                if (bc == 1)      pca_fused_shortlist_r256_kernel<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r256_kernel<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r256_kernel<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r256_kernel<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_kernel_cutlass<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+            } else if (top_per_tile == 4) {
+                if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_kernel_cutlass<4, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             } else {
-                if (bc == 1)      pca_fused_shortlist_r256_kernel<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 2) pca_fused_shortlist_r256_kernel<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else if (bc == 3) pca_fused_shortlist_r256_kernel<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
-                else              pca_fused_shortlist_r256_kernel<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_kernel_cutlass<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
             }
         }
 
@@ -4331,17 +4640,17 @@ void launch_pca_draft_dist_local(
         } else {
             dim3 rerank_grid((eff_K + 7) / 8, bc);
             if (lm_head_local.mode == WeightQuantMode::MXFP8) {
-                pca_rerank_batched_kernel<1><<<rerank_grid, 256, 0, stream>>>(
+                pca_rerank_batched_kernel_cutlass<1><<<rerank_grid, 256, 0, stream>>>(
                     h_sub, lm_head_local.data, lm_head_local.scale, ids_sub, logits_sub, eff_K, lm_head_local.K);
             } else {
-                pca_rerank_batched_kernel<0><<<rerank_grid, 256, 0, stream>>>(
+                pca_rerank_batched_kernel_cutlass<0><<<rerank_grid, 256, 0, stream>>>(
                     h_sub, lm_head_local.data, nullptr, ids_sub, logits_sub, eff_K, lm_head_local.K);
             }
         }
     }
 
     const bool use_local_minp_pf = (lm_head_local.mode == WeightQuantMode::FITQ2);
-    pca_dist_pack_pairs_kernel<<<B_d, 256, 0, stream>>>(
+    pca_dist_pack_pairs_kernel_cutlass<<<B_d, 256, 0, stream>>>(
         d_pca_short_ids, d_pca_short_logits, eff_K, pca.vocab_row0,
         d_draft_descs, out_local_pairs, out_local_cnts, out_row_prop_slots, use_local_minp_pf);
 }
@@ -4355,7 +4664,7 @@ void launch_dist_pca_draft_finalize(
     DraftRowStats* out_stats)
 {
     if (B_d <= 0) return;
-    dist_pca_draft_finalize_kernel<<<B_d, 256, 0, stream>>>(
+    dist_pca_draft_finalize_kernel_cutlass<<<B_d, 256, 0, stream>>>(
         d_draft_descs, arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets,
         d_verify_window, out_stats);
 }
@@ -4376,12 +4685,12 @@ void launch_dist_pv_k2_local(
     if (R <= 0) return;
     cudaMemsetAsync(out_pair_cnt, 0, sizeof(int32_t), stream);
     dim3 g(16, R);
-    dist_pv_k2_local_kernel<<<g, 256, 0, stream>>>(
+    dist_pv_k2_local_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_local_f32, cols_local, global_col_offset,
         d_row_descs, arena.bitsets, d_verify_window,
         pv_scratch.tile_max, pv_scratch.tile_z_in, pv_scratch.tile_z_out,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id);
-    dist_pv_pack_local_kernel<<<R, 256, 0, stream>>>(
+    dist_pv_pack_local_kernel_cutlass<<<R, 256, 0, stream>>>(
         logits_local_f32, cols_local, global_col_offset, max_pairs_cap,
         d_row_descs, arena.ids, arena.counts, d_verify_window,
         pv_scratch.tile_z_in, pv_scratch.tile_z_out,
@@ -4403,17 +4712,156 @@ void launch_dist_pv_k3_verify(
     cudaStream_t stream,
     float* out_sw,
     PvOracleStats* out_oracle,
-    int sw_stride)
+    int sw_stride,
+    float* out_sw_rb)
 {
     if (B <= 0) return;
-    dist_pv_k3_block_verify_kernel<<<B, 256, 0, stream>>>(
+    dist_pv_k3_block_verify_kernel_cutlass<<<B, 256, 0, stream>>>(
         world, d_lane_descs,
         arena.ids, arena.probs, arena.counts, arena.sampled_q, d_verify_window,
         pv_scratch.tile_max, pv_scratch.tile_argmax,
         pv_scratch.tile_z_in, pv_scratch.tile_z_out,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id,
         dist_single_lgt, dist_target_lgt,
-        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride);
+        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride, out_sw_rb);
+}
+
+int launch_test_r4_pca_swz_xgrp_parity(cudaStream_t stream) {
+    constexpr int NT = 32, V = NT * 1024, R = 256;
+    std::vector<float> hhp(8 * R), hus(V);
+    std::vector<uint8_t> hu(size_t(V) * R);
+    uint32_t rng = 0x13572468u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    for (auto& b : hu) b = static_cast<uint8_t>(nx() & 0x3Fu);
+    for (auto& f : hus) f = 0.25f + 0.01f * static_cast<float>(nx() & 31);
+    for (auto& f : hhp) f = (static_cast<float>(nx() % 200) - 100.0f) * 0.01f;
+    float *dhp, *dus; uint8_t* du; int32_t *dref, *dgot;
+    NC_CUDA_CHECK(cudaMalloc(&dhp, hhp.size() * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dus, hus.size() * 4));
+    NC_CUDA_CHECK(cudaMalloc(&du, hu.size()));
+    NC_CUDA_CHECK(cudaMalloc(&dref, size_t(8) * NT * 8 * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dgot, size_t(8) * NT * 8 * 4));
+    NC_CUDA_CHECK(cudaMemcpy(dhp, hhp.data(), hhp.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(dus, hus.data(), hus.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(du, hu.data(), hu.size(), cudaMemcpyHostToDevice));
+    int diffs = 0;
+    for (int tpt : {4, 8}) {
+        for (int bd : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            size_t n = size_t(bd) * NT * tpt;
+            std::vector<int32_t> hr(n), hg(n);
+            for (int b0 = 0; b0 < bd; b0 += 4) {
+                int bc = (bd - b0 >= 4) ? 4 : (bd - b0);
+                if (tpt == 4) {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 4, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 4, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 4, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 4, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                } else {
+                    if (bc == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 8, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                    else if (bc == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 8, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                    else if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 8, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 8, false><<<NT, 256, 0, stream>>>(dhp + b0 * R, du, dus, dref + b0 * NT * tpt, NT, false);
+                }
+            }
+            if (bd <= 4) {
+                if (tpt == 4) {
+                    if (bd == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 4, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bd == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 4, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bd == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 4, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 4, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                } else {
+                    if (bd == 1)      pca_fused_shortlist_r256_kernel_cutlass<1, 8, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bd == 2) pca_fused_shortlist_r256_kernel_cutlass<2, 8, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bd == 3) pca_fused_shortlist_r256_kernel_cutlass<3, 8, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else              pca_fused_shortlist_r256_kernel_cutlass<4, 8, true><<<NT, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                }
+            } else {
+                int bc1 = bd - 4;
+                dim3 xg(2, NT);
+                if (tpt == 4) {
+                    if (bc1 == 1)      pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 1, 4, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bc1 == 2) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 2, 4, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bc1 == 3) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 3, 4, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else               pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 4, 4, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                } else {
+                    if (bc1 == 1)      pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 1, 8, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bc1 == 2) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 2, 8, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else if (bc1 == 3) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 3, 8, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                    else               pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 4, 8, true><<<xg, 256, 0, stream>>>(dhp, du, dus, dgot, NT, false);
+                }
+            }
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            NC_CUDA_CHECK(cudaMemcpy(hr.data(), dref, n * 4, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(hg.data(), dgot, n * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < n; ++i) if (hr[i] != hg[i]) ++diffs;
+        }
+    }
+    cudaFree(dhp); cudaFree(dus); cudaFree(du); cudaFree(dref); cudaFree(dgot);
+    return diffs;
+}
+
+namespace {
+
+__global__ void prompt_nll_kernel_cutlass(
+    const float* __restrict__ logits,
+    int vocab,
+    const int32_t* __restrict__ target,
+    float* __restrict__ nll,
+    int32_t* __restrict__ top)
+{
+    __shared__ float  s_max[256];
+    __shared__ int    s_arg[256];
+    __shared__ double s_sum[256];
+    const int row = static_cast<int>(blockIdx.x);
+    const int t   = static_cast<int>(threadIdx.x);
+    const float* x = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+    float m = x[t];
+    int   a = t;
+    for (int i = t + 256; i < vocab; i += 256) {
+        if (x[i] > m) { m = x[i]; a = i; }
+    }
+    s_max[t] = m;
+    s_arg[t] = a;
+    __syncthreads();
+    for (int half = 128; half > 0; half >>= 1) {
+        if (t < half) {
+            const float o = s_max[t + half];
+            const int   b = s_arg[t + half];
+            if (o > s_max[t] || (o == s_max[t] && b < s_arg[t])) { s_max[t] = o; s_arg[t] = b; }
+        }
+        __syncthreads();
+    }
+    const float best = s_max[0];
+    double sum = 0.0;
+    for (int i = t; i < vocab; i += 256) {
+        sum += static_cast<double>(expf(x[i] - best));
+    }
+    s_sum[t] = sum;
+    __syncthreads();
+    for (int half = 128; half > 0; half >>= 1) {
+        if (t < half) s_sum[t] += s_sum[t + half];
+        __syncthreads();
+    }
+    if (t == 0) {
+        nll[row] = static_cast<float>(log(s_sum[0]) + static_cast<double>(best) - static_cast<double>(x[target[row]]));
+        top[row] = s_arg[0];
+    }
+}
+
+} // namespace
+
+void launch_prompt_nll(
+    const float* logits,
+    int vocab,
+    int rows,
+    const int32_t* target,
+    float* nll,
+    int32_t* top,
+    cudaStream_t stream)
+{
+    if (rows <= 0) return;
+    prompt_nll_kernel_cutlass<<<rows, 256, 0, stream>>>(logits, vocab, target, nll, top);
+    NC_CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace nc

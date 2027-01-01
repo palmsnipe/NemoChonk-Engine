@@ -15,8 +15,10 @@ __pycache__/
 # Runtime state & logs
 run/
 run-tp4/
+run-nano-tp2/
 logs/
 logs-tp4/
+logs-nano-tp2/
 *.log
 *.pid
 *.sock

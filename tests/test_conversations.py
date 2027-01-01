@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import sys
 import unittest
@@ -245,6 +246,38 @@ class ConversationsTest(unittest.TestCase):
             finish = self.streamed(payload)[3] if stream else json.loads(payload)["choices"][0]["finish_reason"]
             self.assertEqual(finish, "tool_calls")
 
+    def test_response_format_in_model_settings(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "answer": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["ticket", "answer"],
+            "additionalProperties": False,
+        }
+        status, payload, _ = self.post(
+            self.ids('[THINK]plan[/THINK]{"ticket":"T1","answer":[1,2]}</s>'),
+            messages=[USER],
+            response_format={"type": "json_schema", "json_schema": {"name": "ticket_reply", "strict": True, "schema": schema}},
+        )
+        self.assertEqual(status, 200, payload[:200])
+        self.assertIn('"json_schema"', self.prompt())
+        self.assertIn('"ticket"', self.prompt())
+        self.assertIn('"reasoning_effort": "high"', self.prompt())
+        self.assertEqual(json.loads(self.engine.requests[-1]["json_schema"]), schema)
+        msg = json.loads(payload)["choices"][0]["message"]
+        self.assertEqual(msg["reasoning"], "plan")
+        self.assertEqual(json.loads(msg["content"]), {"ticket": "T1", "answer": [1, 2]})
+
+        status, _, _ = self.post(self.ids('{"ok":true}</s>'), messages=[USER], response_format={"type": "json_object"})
+        self.assertEqual(status, 200)
+        self.assertIn('"json_schema"', self.prompt())
+
+        status, _, _ = self.post(self.ok, messages=[USER], response_format={"type": "text"})
+        self.assertEqual(status, 200)
+        self.assertNotIn('"json_schema"', self.prompt())
+
     def test_tool_call_cut_off_by_max_tokens_reports_length(self):
         cut = self.ids('[THINK]x[/THINK][TOOL_CALLS]write[ARGS]{"path": "a.py", "body": "print(')
         whole = self.ids('[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{"a": 1}</s>')
@@ -270,6 +303,72 @@ class ConversationsTest(unittest.TestCase):
         self.assertFalse(choice["message"].get("tool_calls"))
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(self.streamed(self.post(out, messages=[USER], stream=True)[1])[0], text)
+
+    def assert_reply(self, out, want, **body):
+        """The reply to `out` is `want`, (content, call arguments, finish_reason), whole and streamed."""
+        for stream in (False, True):
+            with self.subTest(want=want, stream=stream, **body):
+                payload = self.post(out, messages=[USER], stream=stream, **body)[1]
+                if stream:
+                    content, _, args, finish = self.streamed(payload)
+                    calls = list(args.values())
+                    self.assertEqual(list(args), list(range(len(args))))
+                else:
+                    choice = json.loads(payload)["choices"][0]
+                    content, finish = choice["message"]["content"] or "", choice["finish_reason"]
+                    calls = [c["function"]["arguments"] for c in choice["message"].get("tool_calls") or []]
+                self.assertEqual((content, calls, finish), want)
+
+    def test_markers_spelled_in_the_arguments_stay_in_them(self):
+        args = '{"body": "<s>old</s> [TOOL_CALLS] [ARGS] [THINK]"}'
+        legacy = '[{"name": "write", "arguments": %s}]' % args
+        for call in (self.ids("[TOOL_CALLS]write[ARGS]") + self.tok.encode_text(args),
+                     self.ids("[TOOL_CALLS]") + self.tok.encode_text(legacy)):
+            self.assert_reply(call + self.ids("</s>"), ("", [args], "tool_calls"))
+
+    def test_args_spelled_after_a_call_token_start_no_call(self):
+        text = 'get_weather[ARGS]{"city": "Paris"}'
+        self.assert_reply(self.ids("[TOOL_CALLS]") + self.tok.encode_text(text) + self.ids("</s>"), (text, [], "stop"))
+
+    def test_json_without_name_after_call_token_stays_content(self):
+        for text in ('{"a": 1}', '[{"x": "y"}]', '[{"name": ""}]'):
+            self.assert_reply(self.ids("[TOOL_CALLS]") + self.tok.encode_text(text) + self.ids("</s>"),
+                              (text, [], "stop"))
+
+    def test_control_tokens_that_mark_nothing_are_not_written_out(self):
+        inst, call_id = (self.tok.special_id(s) for s in ("[INST]", "[CALL_ID]"))
+        self.assert_reply([*self.ids("a"), inst, *self.ids(" b"), call_id, *self.ids("[ARGS] c[/THINK]</s>")],
+                          ("a b c", [], "stop"))
+        self.assert_reply([*self.ids('[TOOL_CALLS]f[ARGS]{"a": "x'), inst, *self.ids('[/THINK]"}</s>')],
+                          ("", ['{"a": "x"}'], "tool_calls"))
+
+    def test_text_after_a_call_token_without_a_call_is_kept(self):
+        self.assert_reply(self.ids("Here is a story.[TOOL_CALLS] story}\nOnce there stood an orchard.</s>"),
+                          ("Here is a story. story}\nOnce there stood an orchard.", [], "stop"))
+        # cut off by max_tokens: a call without its [ARGS] can't be told from text
+        self.assert_reply(self.ids("Here is a story.[TOOL_CALLS] Once there"),
+                          ("Here is a story. Once there", [], "length"))
+
+    def test_several_call_tokens_without_a_call_lose_no_text(self):
+        for body in ({}, {"parallel_tool_calls": False}):
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[TOOL_CALLS][TOOL_CALLS] three</s>"),
+                              ("one two three", [], "stop"), **body)
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[THINK] three[/THINK] four</s>"),
+                              ("one two three four", [], "stop"), **body)
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[THINK] three[TOOL_CALLS] four</s>"),
+                              ("one two three four", [], "stop"), **body)
+            self.assert_reply(self.ids('one[TOOL_CALLS][ARGS] two</s>'), ("one two", [], "stop"), **body)
+
+    def test_a_call_after_a_call_token_without_a_call_is_still_a_call(self):
+        legacy = '[TOOL_CALLS][{"name": "f", "arguments": {"a": 1}}]'
+        for body in ({}, {"parallel_tool_calls": False}):
+            for reply in ('[TOOL_CALLS][TOOL_CALLS]f[ARGS]{"a": 1}</s>', legacy + "</s>",
+                          "[TOOL_CALLS]" + legacy + "</s>", legacy + "[TOOL_CALLS]</s>"):
+                self.assert_reply(self.ids(reply), ("", ['{"a": 1}'], "tool_calls"), **body)
+
+    def test_stop_sequence_in_the_text_after_a_call_token(self):
+        for end in ("</s>", ""):
+            self.assert_reply(self.ids("one[TOOL_CALLS] two, three" + end), ("one two,", [], "stop"), stop=[" three"])
 
     def test_failed_stream_ends_with_an_error_event_and_done(self):
         for end in ("reset", "eof"):
@@ -493,6 +592,44 @@ class UnknownPathTest(unittest.TestCase):
                 response.begin()
                 self.assertEqual(response.status, 404, body)
             engine.stream_tokens.assert_not_called()
+
+
+class RefusedKeyTest(unittest.TestCase):
+    def test_body_of_a_refused_request_is_not_the_next_request(self):
+        body = b'{"messages": [{"role": "user", "content": "private words"}]}'
+        request = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n"
+                   b"Content-Length: %d\r\n\r\n" % len(body)) + body
+        request += b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer right\r\n\r\n"
+        engine = Mock()
+        engine.health.return_value = {"max_seq_len": 4096}
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(request)
+        reply = io.BytesIO()
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(engine, Mock(), "test")
+        with patch.dict(os.environ, {"API_KEY": "right"}), patch.object(handler, "log_message") as log:
+            handler(sock, ("127.0.0.1", 1), None)
+        statuses = re.findall(rb"HTTP/1\.1 (\d{3}) ", reply.getvalue())
+        self.assertEqual(statuses, [b"401", b"200"])
+        self.assertNotIn("private words", str(log.call_args_list))
+        engine.stream_tokens.assert_not_called()
+
+
+class PeerResetTest(unittest.TestCase):
+    def test_connection_reset_on_idle_keepalive_closes_quietly(self):
+        class ResettingReader:
+            def readline(self, _limit=-1):
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+            def close(self):
+                pass
+
+        engine = Mock()
+        sock = Mock()
+        sock.makefile.side_effect = [ResettingReader(), io.BytesIO()]
+        handler = make_handler(engine, Mock(), "test")
+        # Must not raise ConnectionResetError out of BaseHTTPRequestHandler.handle()
+        handler(sock, ("127.0.0.1", 1), None)
 
 
 if __name__ == "__main__":

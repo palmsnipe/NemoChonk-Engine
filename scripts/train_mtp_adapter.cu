@@ -101,18 +101,18 @@ static bool load_output_weight_bf16(const std::string& model_dir, std::vector<__
 
 // ---------- CUDA Kernels ----------
 
-__global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n) {
+__global__ void bf16_to_f32_kernel_cutlass(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n) {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __bfloat162float(in[i]);
 }
 
-__global__ void f32_to_bf16_kernel(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
+__global__ void f32_to_bf16_kernel_cutlass(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2bfloat16(in[i]);
 }
 
 // u[m, r] += b[depth[m], r]; z[m, r] = silu(u[m, r])
-__global__ void add_bias_silu_kernel(
+__global__ void add_bias_silu_kernel_cutlass(
     float* __restrict__ u,
     float* __restrict__ z,
     const float* __restrict__ b_depth,
@@ -132,7 +132,7 @@ __global__ void add_bias_silu_kernel(
 
 // h_hat_f32[m, j] = alpha[d, j] * h_mtp[m, j] + beta[d, j] + g[d, j] * delta[m, j]
 // Also emits h_hat_bf16[m, j] for fast cuBLAS BF16 LM-head GEMM!
-__global__ void combine_residual_kernel(
+__global__ void combine_residual_kernel_cutlass(
     const float* __restrict__ h_mtp,
     const float* __restrict__ delta,
     const float* __restrict__ alpha,
@@ -153,7 +153,7 @@ __global__ void combine_residual_kernel(
 
 // Exact 262,144-vocab KL(p_T || q_hat) + TV overlap + exact dL/dZ_q kernel (1 CTA per sample m)
 // Each CTA has 256 threads scanning V=262144 in 3 streaming passes (max -> sum -> grad+metrics).
-__global__ void vocab_kl_tv_grad_kernel(
+__global__ void vocab_kl_tv_grad_kernel_cutlass(
     const float* __restrict__ Z_t,       // [M, V]
     const float* __restrict__ Z_q,       // [M, V]
     const float* __restrict__ temps,     // [M] target T (0.7 or 1.0)
@@ -311,7 +311,7 @@ __global__ void vocab_kl_tv_grad_kernel(
 //   h_hat = alpha[d]*h_mtp + beta[d] + g[d]*delta
 //   -> d_delta[m,j] = d_hhat[m,j] * g[d,j]
 //   -> atomicAdd into grad_alpha[d,j], grad_beta[d,j], grad_g[d,j]
-__global__ void bwd_residual_kernel(
+__global__ void bwd_residual_kernel_cutlass(
     const float* __restrict__ d_hhat,
     const float* __restrict__ h_mtp,
     const float* __restrict__ delta,
@@ -337,7 +337,7 @@ __global__ void bwd_residual_kernel(
 
 // Backward through SiLU + depth bias:
 //   z = u * sig(u); dz/du = sig(u) * (1 + u * (1 - sig(u)))
-__global__ void bwd_silu_bias_kernel(
+__global__ void bwd_silu_bias_kernel_cutlass(
     const float* __restrict__ d_z,
     const float* __restrict__ u,
     const int* __restrict__ depths,
@@ -357,7 +357,7 @@ __global__ void bwd_silu_bias_kernel(
     atomicAdd(&grad_b[d * R + r], du);
 }
 
-__global__ void adamw_step_kernel(
+__global__ void adamw_step_kernel_cutlass(
     float* __restrict__ w,
     float* __restrict__ m1,
     float* __restrict__ m2,
@@ -410,7 +410,7 @@ struct ParamTensor {
     void zero_grad() { CHECK_CUDA(cudaMemset(g, 0, n * sizeof(float))); }
     void step(float lr, float wd, float b1, float b2, float bc1, float bc2) {
         int blocks = static_cast<int>((n + 255) / 256);
-        adamw_step_kernel<<<blocks, 256>>>(w, m1, m2, g, n, lr, wd * wd_mult, b1, b2, bc1, bc2, 1e-8f, anchor);
+        adamw_step_kernel_cutlass<<<blocks, 256>>>(w, m1, m2, g, n, lr, wd * wd_mult, b1, b2, bc1, bc2, 1e-8f, anchor);
     }
 };
 
@@ -541,19 +541,19 @@ int main(int argc, char** argv) {
 
         int nD = cur_m * D;
         int nR = cur_m * rank;
-        bf16_to_f32_kernel<<<(nD + 255) / 256, 256>>>(d_anc_bf16, d_anc, nD);
-        bf16_to_f32_kernel<<<(nD + 255) / 256, 256>>>(d_mtp_bf16, d_mtp, nD);
+        bf16_to_f32_kernel_cutlass<<<(nD + 255) / 256, 256>>>(d_anc_bf16, d_anc, nD);
+        bf16_to_f32_kernel_cutlass<<<(nD + 255) / 256, 256>>>(d_mtp_bf16, d_mtp, nD);
 
         float one = 1.0f, zero = 0.0f;
         // Row-major u[m, R] = h_mtp[m, D] @ A[R, D]^T + h_anc[m, D] @ C[R, D]^T
         // Col-major: u^T[R, m] = A^T_cm[R, D] @ h_mtp^T_cm[D, m] -> A stored row-major [R, D] is col-major [D, R], so OP_T!
         CHECK_CUBLAS(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, rank, cur_m, D, &one, p_A.w, D, d_mtp, D, &zero, d_u, rank));
         CHECK_CUBLAS(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, rank, cur_m, D, &one, p_C.w, D, d_anc, D, &one,  d_u, rank));
-        add_bias_silu_kernel<<<(nR + 255) / 256, 256>>>(d_u, d_z, p_b.w, d_depths, cur_m, rank);
+        add_bias_silu_kernel_cutlass<<<(nR + 255) / 256, 256>>>(d_u, d_z, p_b.w, d_depths, cur_m, rank);
 
         // Row-major delta[m, D] = z[m, R] @ B[D, R]^T
         CHECK_CUBLAS(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, cur_m, rank, &one, p_B.w, rank, d_z, rank, &zero, d_delta, D));
-        combine_residual_kernel<<<(nD + 255) / 256, 256>>>(d_mtp, d_delta, p_alpha.w, p_beta.w, p_g.w, d_depths, d_hhat_bf16, cur_m, D);
+        combine_residual_kernel_cutlass<<<(nD + 255) / 256, 256>>>(d_mtp, d_delta, p_alpha.w, p_beta.w, p_g.w, d_depths, d_hhat_bf16, cur_m, D);
 
         // Exact 262,144-vocab target & draft logits via BF16 Tensor Core GEMM -> FP32!
         // Row-major Z[m, V] = H[m, D] @ W[V, D]^T  => Col-major Z^T[V, m] = W_cm[D, V]^T @ H_cm[D, m]
@@ -564,7 +564,7 @@ int main(int argc, char** argv) {
                                   d_W, CUDA_R_16BF, D, d_hhat_bf16, CUDA_R_16BF, D, &zero,
                                   d_Zq, CUDA_R_32F, V, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        vocab_kl_tv_grad_kernel<<<cur_m, 256>>>(d_Zt, d_Zq, d_temps, draft_temp_scale, draft_min_p,
+        vocab_kl_tv_grad_kernel_cutlass<<<cur_m, 256>>>(d_Zt, d_Zq, d_temps, draft_temp_scale, draft_min_p,
                                                 cur_m, V, do_train, d_dZq_bf16, d_kl, d_tvr, d_tvm);
 
         if (do_train) {
@@ -575,7 +575,7 @@ int main(int argc, char** argv) {
                                       d_dhhat, CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
             p_alpha.zero_grad(); p_beta.zero_grad(); p_g.zero_grad(); p_b.zero_grad();
-            bwd_residual_kernel<<<(nD + 255) / 256, 256>>>(d_dhhat, d_mtp, d_delta, p_g.w, d_depths,
+            bwd_residual_kernel_cutlass<<<(nD + 255) / 256, 256>>>(d_dhhat, d_mtp, d_delta, p_g.w, d_depths,
                                                            d_ddelta, p_alpha.g, p_beta.g, p_g.g, cur_m, D);
 
             // delta[m, D] = z[m, R] @ B[D, R]^T
@@ -584,7 +584,7 @@ int main(int argc, char** argv) {
             // d_z[m, R] = d_delta[m, D] @ B[D, R] => Col-major d_z^T[R, m] = B_cm[R, D] @ d_delta^T[D, m] (OP_N, OP_N)
             CHECK_CUBLAS(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, rank, cur_m, D, &one, p_B.w, rank, d_ddelta, D, &zero, d_dz, rank));
 
-            bwd_silu_bias_kernel<<<(nR + 255) / 256, 256>>>(d_dz, d_u, d_depths, d_du, p_b.g, cur_m, rank);
+            bwd_silu_bias_kernel_cutlass<<<(nR + 255) / 256, 256>>>(d_dz, d_u, d_depths, d_du, p_b.g, cur_m, rank);
 
             // u[m, R] = h_mtp[m, D] @ A[R, D]^T + h_anc[m, D] @ C[R, D]^T
             // grad_A[R, D] = d_u^T @ h_mtp => Col-major grad_A^T[D, R] = h_mtp^T[D, m] @ d_u[m, R] (OP_N, OP_T)

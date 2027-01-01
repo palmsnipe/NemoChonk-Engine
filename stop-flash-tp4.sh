@@ -31,8 +31,8 @@ fi
 
 # 1. Stop OpenAI HTTP server on spark5
 if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
-  systemctl --user stop nemochonk-flash-tp4-http 2>/dev/null || true
-  systemctl --user reset-failed nemochonk-flash-tp4-http 2>/dev/null || true
+  systemctl --user stop "${HTTP_UNIT_NAME}" 2>/dev/null || true
+  systemctl --user reset-failed "${HTTP_UNIT_NAME}" 2>/dev/null || true
 fi
 
 if [[ -f "${RUN_DIR}/http.pid" ]]; then

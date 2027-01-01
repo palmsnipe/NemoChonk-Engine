@@ -10,12 +10,18 @@
 #include <unordered_map>
 #include <vector>
 
+#include "nc_attic.h"
 #include "nc_config.h"
+#include "nc_graph_lru.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
+#include "nc_time_accounting.h"
 #include "nc_tool_choice.h"
+#include "nc_json_constraint.h"
 #include "nc_tp.h"
 #include "nc_types.h"
+#include "nc_prefill_chunk.h"
+#include "nc_upload_ring.h"
 #include "nc_vision.h"
 
 namespace nc {
@@ -65,6 +71,18 @@ struct EngineMetricsSnapshot {
     uint64_t mtp_drafted_total       = 0;
     uint64_t mtp_accepted_total      = 0;
     uint64_t copy_draft_accepted     = 0;
+    uint64_t gpu_prefill_us_total    = 0;
+    uint64_t gpu_decode_us_by_b[GPU_DECODE_BUCKETS] = {};
+    uint64_t gpu_idle_us_total       = 0;
+    uint64_t gpu_overhead_us_total   = 0;
+    uint64_t graph_capture_us_total  = 0;
+    uint64_t graph_capture_count_total = 0;
+    uint64_t mtp_cycles_total        = 0;
+    uint64_t copy_draft_proposed     = 0;
+    uint64_t decode_steps_total      = 0;
+    uint64_t decode_rows_total       = 0;
+    uint64_t decode_gpu_us_total     = 0;
+    uint64_t decode_step_us_total    = 0;
 };
 
 struct SpecLane {
@@ -74,9 +92,15 @@ struct SpecLane {
     int start_pos = 0; // slot starting position (cur_pos for trunk, mtp_pos for MTP)
 };
 
+struct PromptScoreSink {
+    std::vector<float>   nll;
+    std::vector<int32_t> top;
+};
+
 struct ConcurrentRequest {
     ToolHeader tool_header;
     ThinkBudget think_budget;
+    JsonConstraint json_constraint;
     std::vector<int> prompt_ids;
     std::vector<int> prediction_ids; // Optional OpenAI "prediction" tokens for instant copy-drafting!
     std::vector<ImageInput> images;
@@ -84,6 +108,7 @@ struct ConcurrentRequest {
     std::function<bool(int)> on_token;
     std::function<void(const GenerationStats&)> on_done;
     int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
+    std::shared_ptr<PromptScoreSink> score_sink; // Optional prompt NLL scoring sink for echo/prompt_logprobs.
 };
 
 class NemoChonkEngine {
@@ -114,6 +139,8 @@ public:
     int tp_rank() const { return tp_.rank(); }
     bool tp_active() const { return tp_.active(); }
     int max_slots() const { return static_cast<int>(slots_.size()); }
+    int vocab_size() const { return weights_.cfg.vocab_size; }
+    int max_seq_len() const { return weights_.rt.max_seq_len; }
     int active_sessions() const { return active_sessions_.load(std::memory_order_relaxed); }
     EngineMetricsSnapshot metrics_snapshot() const;
 
@@ -207,6 +234,7 @@ public:
 
     const DeviceProfile& device() const { return device_; }
     const ModelWeights& weights() const { return weights_; }
+    bool has_vision() const { return has_vision_; }
 
 private:
     void allocate_scratchpads();
@@ -236,7 +264,10 @@ private:
         int slot_idx,
         bool defer_allreduce = false,
         bool precomputed_qkv_db = false,
-        bool skip_wo = false);
+        bool skip_wo = false,
+        const uint8_t* opt_normed_fp8 = nullptr,
+        const uint8_t* opt_normed_sf_lt = nullptr,
+        bool prefer_2vt_scan = false);
 
     void run_gdp_layer_lanes(
         const GdpLayerWeights& gdp,
@@ -249,6 +280,29 @@ private:
         __nv_bfloat16* out,
         bool defer_allreduce = false);
 
+    // Round 32 Bet B & Bet D (FITQ2 TP=2): Optional scratch remap & precomputed 5C-PQ view for SMQA+MoE (0 B extra RAM).
+    struct SmqaScratchView {
+        __nv_bfloat16* smqa_attn_out  = nullptr;
+        __nv_bfloat16* idx_q_norm     = nullptr;
+        __nv_bfloat16* idx_q_raw      = nullptr;
+        uint8_t*       idx_q_fp8      = nullptr;
+        int32_t*       idx_topk       = nullptr;
+        bool           precomputed_pq = false;
+        cudaEvent_t    wait_idx_kw_ev = nullptr;
+        cudaEvent_t    wait_pq_ev     = nullptr;
+        cudaEvent_t    wait_wqkv_ev   = nullptr;
+        const __nv_bfloat16* pre_q_buf  = nullptr;
+        const __nv_bfloat16* pre_kv_buf = nullptr;
+    };
+
+    void run_smqa_qkv_proj(
+        const SparseMqaLayerWeights& smqa,
+        const __nv_bfloat16* normed_in,
+        int rows,
+        bool is_prefill,
+        cudaStream_t stream,
+        const SmqaScratchView* scratch_ovr = nullptr);
+
     void run_sparse_mqa_layer(
         const SparseMqaLayerWeights& smqa,
         int cache_layer_idx,
@@ -258,7 +312,10 @@ private:
         __nv_bfloat16* out,
         int slot_idx,
         bool defer_allreduce = false,
-        bool precomputed_qkv = false);
+        bool precomputed_qkv = false,
+        const uint8_t* opt_normed_fp8 = nullptr,
+        const uint8_t* opt_normed_sf_lt = nullptr,
+        const SmqaScratchView* scratch_ovr = nullptr);
 
     // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
     void run_sparse_mqa_layer_qp(
@@ -327,6 +384,28 @@ private:
         bool defer_allreduce = false,
         cudaStream_t stream = nullptr);
 
+    void run_moe_adapter_down_accum(
+        const MoeLayerWeights& moe,
+        const __nv_bfloat16* shortcut_normed,
+        int T,
+        __nv_bfloat16* dst_lat,
+        bool sharded,
+        cudaStream_t stream);
+
+    void run_moe_adapter_up_accum(
+        const MoeLayerWeights& moe,
+        int T,
+        __nv_bfloat16* dst_out,
+        bool sharded,
+        cudaStream_t stream);
+
+    void run_moe_adapter_shared_accum(
+        const MoeLayerWeights& moe,
+        const __nv_bfloat16* ffn_normed,
+        int T,
+        __nv_bfloat16* dst_out,
+        cudaStream_t stream);
+
     // Unified LM head helper: runs local full-vocab on Nano/TP=1, or 4-rank TP-sharded LM head
     // + Direct-RDMA Row AllGather (4x bandwidth, -1.67 GiB rank 0 VRAM, 100% bit-exact logits!) on Flash TP>1.
     void run_lm_head_logits(
@@ -335,6 +414,7 @@ private:
         bool use_draft,
         int src_buf_id,
         int row_offset = 0);
+    void score_prompt_rows(ConcurrentRequest& req, int pos, int row0, int n);
 
     // Distributed sharded greedy argmax: computes exact global argmax across TP ranks using only
     // 8*T bytes/worker inline RDMA (32,000x less traffic than gathering [T, 65536] FP32 logits!).
@@ -416,6 +496,9 @@ private:
     void emit_mtp_cache_only_dev_kernels(int num_lanes, int max_rows, int total_rows,
                                          const SmqaLaneBatch* d_smqa_batch);
     void instantiate_fitq2_tp4_trunk_graph(cudaGraph_t graph, int total_rows, cudaGraphExec_t* out_exec);
+    void instantiate_nano_trunk_graph(cudaGraph_t graph, int total_rows, int prio_mode, cudaGraphExec_t* out_exec,
+                                      int w1_prio_hi = 0, int w2_prio_hi = 0,
+                                      int main_prio_ovr = 0, int moe_chain_hi = 0);
     void build_dsa_shared_plan(const SmqaLaneBatch& sb, const int* lane_slot_ids,
                                int topk, DsaSharedPlan& out) const;
 
@@ -426,8 +509,14 @@ private:
 
     // Round 7 Frontier 1: Dynamic Paged KV + Cross-Slot Global Prefix Pool helpers
     bool ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream);
-    void cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cudaStream_t stream);
-    bool evict_one_global_prefix();
+    bool cow_slot_last_page_checked(int slot_idx, int cur_pos, cudaStream_t stream,
+                                    int protected_idx = -1, int* out_cow_lp = nullptr);
+    int global_prefix_reclaimable_pages(const PrefixCheckpoint& e) const;
+    int count_reclaimable_unprotected_pages(int protected_idx = -1) const;
+    std::vector<nc::PrefixEvictCandidate> build_prefix_evict_candidates(int protected_idx = -1) const;
+    void pin_prefix_for_slot(int slot_idx, int prefix_idx);
+    void unpin_prefix_for_slot(int slot_idx, int prefix_idx = -1);
+    bool evict_one_global_prefix(int protected_idx = -1);
     void clear_global_prefix_entry(PrefixCheckpoint& e);
     void publish_global_prefix(int slot_idx, const std::vector<int>& toks,
                                const std::vector<ImageSpanKey>& img_spans,
@@ -489,6 +578,9 @@ private:
                              size_t(rows)*q_dim*2, owner, main_stream_);
     }
     std::vector<PrefixCheckpoint> global_prefixes_;
+    AtticRange prefix_attic_;   // display carveout holding global_prefixes_' buffers (NC_SPARK_ATTIC=1)
+    std::vector<int> prefix_pin_counts_;
+    std::vector<int> slot_pinned_prefix_;
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;
     bool tp4_mtp_graph_enabled_        = false;
@@ -515,10 +607,30 @@ private:
     std::atomic<uint64_t> mtp_drafted_total_{0};
     std::atomic<uint64_t> mtp_accepted_total_{0};
     std::atomic<uint64_t> copy_draft_accepted_total_{0};
+    std::atomic<uint64_t> gpu_prefill_us_total_{0};
+    std::atomic<uint64_t> gpu_decode_us_by_b_[GPU_DECODE_BUCKETS] = {};
+    std::atomic<uint64_t> gpu_idle_us_total_{0};
+    std::atomic<uint64_t> gpu_overhead_us_total_{0};
+    std::atomic<uint64_t> graph_capture_us_total_{0};
+    std::atomic<uint64_t> graph_capture_count_total_{0};
+    std::atomic<uint64_t> mtp_cycles_total_{0};
+    std::atomic<uint64_t> copy_draft_proposed_total_{0};
+    std::atomic<uint64_t> decode_steps_total_{0};
+    std::atomic<uint64_t> decode_rows_total_{0};
+    std::atomic<uint64_t> decode_gpu_us_total_{0};
+    std::atomic<uint64_t> decode_step_us_total_{0};
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
     cudaStream_t rdma_stream_ = nullptr;
+    PinnedUploadRing upload_ring_;
+    JsonVocab json_vocab_;
+    std::string model_dir_;
+    uint32_t* d_json_mask_ = nullptr;
+    size_t d_json_mask_words_ = 0;
+    std::vector<uint32_t> h_json_mask_;
+    bool ensure_json_vocab();
+    void constrain_json_row(const JsonConstraint& jc, float* row, int vocab);
     cudaEvent_t shortcut_ready_ev_    = nullptr;
     cudaEvent_t moe_done_ev_          = nullptr;
     cudaEvent_t ffn_local_ready_ev_   = nullptr;
@@ -568,6 +680,10 @@ private:
     // Split-trunk static TRUNK+VERIFY graphs shared across roots, keyed by (B, R, long_ctx).
     std::unordered_map<uint64_t, cudaGraphExec_t> fused_spec_trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> mtp_cache_only_graphs_;
+    // Bound on kept graphs (NC_GRAPH_CACHE_MAX), least recently used first.
+    nc::GraphLru graph_lru_;
+    uint64_t     graph_evictions_ = 0;
+    void graph_cache_make_room(size_t incoming);
 
     // Reusable device scratchpads (allocated once at init, zero dynamic malloc during inference!)
     struct Scratch {
@@ -604,6 +720,7 @@ private:
         float* idx_weights           = nullptr; // [max_batch, 4]
         float* idx_scores            = nullptr; // [max_score_rows, max_seq_len]
         int32_t* idx_topk            = nullptr; // [max_batch, 2048]
+        int32_t* d_pq_map            = nullptr; // [4 * (max_batch/2)] 5C-PQ row permutation tables (0.125 MiB)
 
         // MoE & Dense FFN scratch (dedicated buffers so moe_stream never aliases main_stream!)
         float* moe_router_logits     = nullptr; // [max_batch, 512]
@@ -623,6 +740,8 @@ private:
         float* moe_gather_wt         = nullptr; // [max_batch * 10]
         __nv_bfloat16* ffn_inter     = nullptr; // [ffn_inter_rows, max_ffn_d]
         int ffn_inter_rows           = 0;
+        __nv_bfloat16* adapter_moe_inter = nullptr; // [max_batch, 256] BF16 (disjoint from shared stream)
+        __nv_bfloat16* adapter_sh_inter  = nullptr; // [max_batch, 512] BF16 (disjoint from moe stream)
 
         // Dequant tile workspace for cuBLAS prefill GEMM (128 MiB -> fits wqkv_gate [18432,3072] in 1 tile!)
         __nv_bfloat16* w_dequant     = nullptr;
@@ -650,6 +769,8 @@ private:
         float* pca_approx            = nullptr; // [262144]
         int32_t* pca_short_ids       = nullptr; // [4096]
         float* pca_short_logits      = nullptr; // [4096]
+        uint32_t* dense_w2_mask      = nullptr; // [384] union-nz mask for sparse dense_w2
+        float* dense_w2_part         = nullptr; // [4 * 32 * 3072] FP32 partials for bit-exact sparse dense_w2
         int32_t* d_sampled_tok       = nullptr; // [max_logits_rows]
         int32_t* d_spec_accepted     = nullptr; // [max_logits_rows]
         float* d_sampled_prob        = nullptr; // [max_logits_rows]
@@ -692,6 +813,7 @@ private:
         int32_t* d_pv_next_tok                = nullptr; // [max_slots]
         float*   d_pv_sw                      = nullptr; // [max_props] exact per-lane s_w[0..5] keyed by logical b*6+d
         DraftRowStats* d_draft_stats          = nullptr; // [max_props] per-proposal stats keyed by logical prop_slot
+        float*   d_pv_sw_rb                   = nullptr; // [max_slots * 4] Round 7 exact Rao-Blackwellized E[w_{j+1}]=w_j-D_j
         FusedSpecCondCfg*    d_cond_cfg       = nullptr; // [1] Round 6 GPU conditional super-graph config
         int32_t*             d_chosen_k       = nullptr; // [MAX_LANES] Round 6/7 GPU-chosen K per lane
         FusedSpecCondCfg*    h_pin_cond_cfg   = nullptr; // pinned [1]
@@ -708,6 +830,7 @@ private:
         int32_t* h_pin_pv_next_tok            = nullptr; // pinned [max_slots]
         float*   h_pin_pv_sw                  = nullptr; // pinned [max_props]
         DraftRowStats* h_pin_draft_stats      = nullptr; // pinned [max_props]
+        float*   h_pin_pv_sw_rb               = nullptr; // pinned [max_slots * 4] Round 7 exact w_j-D_j
         PvOracleStats* h_pin_pv_oracle        = nullptr; // pinned [max_slots]
         int32_t* h_pin_moe_uniq_sum           = nullptr; // pinned [1]
         GdpRingLaneBatch* h_pin_gdp_lane_batch = nullptr; // pinned [1]

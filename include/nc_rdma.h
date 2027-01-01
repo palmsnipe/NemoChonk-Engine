@@ -34,6 +34,7 @@ static constexpr int      RDMA_MAX_RANKS         = 4;
 static constexpr int      RDMA_MAX_RAILS         = 2;
 static constexpr int      RDMA_SLOTS             = 4;
 static constexpr size_t   RDMA_SLOT_CAP          = 2ULL * 1024ULL * 1024ULL; // 2 MiB per rank per slot
+static constexpr uint32_t RDMA_P2P_PUSH_CAP      = 262144u;                  // 256 KiB/slot direct P2P push staging
 static constexpr uint32_t RDMA_DUAL_RAIL_BYTES   = 32768u;                   // >= 32 KiB stripes across both CX7 rails (env NC_RDMA_DUAL_RAIL_BYTES)
 
 static constexpr uint32_t RDMA_OP_MASK           = 0xFFu;
@@ -61,12 +62,16 @@ struct RdmaDevChannel {
     int rank      = 0;
     int world     = 1;
     int num_rails = 0;
+    uint8_t p2p_direct = 0;                                     // 1 = direct GPU->GPU VRAM signaling (zero CPU proxy)
     uint32_t cap  = 0;
     uint32_t dual_rail_bytes = RDMA_DUAL_RAIL_BYTES;
     uint8_t*  src[RDMA_SLOTS][RDMA_MAX_RANKS];                  // [slot][rank] data staging
     uint8_t*  rs_tx[2][RDMA_MAX_RANKS];                         // [s&1][peer] Reduce-Scatter TX staging
     uint64_t* rs_tx_done[2];                                    // [s&1] HOST_NUMA TX verbs completion seq per RS bank
     RdmaFlag* wait[RDMA_SLOTS][RDMA_MAX_RANKS][RDMA_MAX_RAILS]; // [slot][peer_rank][rail] arrival flags
+    RdmaFlag* peer_wait[RDMA_SLOTS][RDMA_MAX_RANKS];            // [slot][peer_rank] remote wait[slot][my_rank][0] in peer VRAM
+    uint8_t*  p2p_rx[RDMA_SLOTS];                               // [slot] local VRAM buffer where peer pushes <= 256 KiB ARs
+    uint8_t*  p2p_peer_rx[RDMA_SLOTS];                          // [slot] peer VRAM buffer where I push <= 256 KiB ARs (world==2)
     RdmaFlag* post[RDMA_SLOTS];                                 // [slot] GPU -> CPU proxy doorbell
     unsigned long long* seq    = nullptr;                       // device mem: last completed collective seq
     unsigned long long* ready  = nullptr;                       // device mem: last arrived collective seq
@@ -128,7 +133,7 @@ void launch_rdma_allreduce_bf16_rs_ag(
 //     inside `wide_streams [T, 3, D]`, cutting WideResidual DRAM traffic by 75% and eliminating 100%
 //     of intermediate update buffer writes/reads!
 //   - Preserves bit-exact FP32 rank-order 0..3 RS reduction, BF16 update rounding, 3-stream FMA rounding,
-//     and 256-thread `d = tid + 256*j` RMS reduction tree matching `wide_write_dual_read_rmsnorm_kernel`.
+//     and 256-thread `d = tid + 256*j` RMS reduction tree matching `wide_write_dual_read_rmsnorm_kernel_cutlass`.
 //   - Optional `out2_owned` writes contiguous `[N_owned_padded, D]` shortcut-normed rows for P7B!
 void launch_rdma_allreduce_bf16_rs_ag_wide(
     const RdmaDevChannel& ch,
@@ -147,7 +152,8 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     cudaStream_t stream,
     size_t split_after_pairs = 0,
     cudaEvent_t split_event = nullptr,
-    __nv_bfloat16* out1_owned = nullptr);   // Round 20 Bet 2a: optional compact owner copy of out1_normed
+    __nv_bfloat16* out1_owned = nullptr,    // Round 20 Bet 2a: optional compact owner copy of out1_normed
+    const __nv_bfloat16* in_owned_b = nullptr); // Round 30 TP=2 Owned-Wide: optional owned routed_out summed into reduced in_partial
 
 // Round 20 Bet 1: Fused RS + WideResidual + Dual RMSNorm + bit-exact FITQ2 A8 rot-quant + A8 Row AG
 //   - Cuts AG wire by 48.3% (5,824 B/row vs 11,264 B/row BF16) and eliminates receiver fitq_rot_quant_a8_decode!
@@ -173,7 +179,11 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     int T, int D, int num_streams, float eps,
     cudaStream_t stream,
     size_t split_after_pairs = 0,
-    cudaEvent_t split_event = nullptr);
+    cudaEvent_t split_event = nullptr,
+    const __nv_bfloat16* in_owned_b = nullptr,
+    const int* stripe_end_pairs = nullptr,
+    int n_stripe_ends = 0,
+    cudaEvent_t* stripe_events = nullptr); // Round 30 TP=2 Owned-Wide: optional owned routed_out summed into reduced in_partial
 
 // Round 20 Bet 1: Tiny AllGather of owner-computed rank-grouped `w_decay_beta_full` ([N_owned_padded, 4*db_local])
 //   scatters each rank's `[rank*db_local .. (rank+1)*db_local)` slice directly into `db_out[global_t, db_local]`!
@@ -237,6 +247,20 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
     int T_eff, int start_pos_eff,
     cudaStream_t stream);
 
+// Round 35 W4B: Owned-interleaved macro slice AllGather for TP=2 Block 51 S1 (h50_owned -> MTP cache).
+void launch_rdma_smqa_kv_idx_allgather_owned_slice(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* qkv_owned_slice,       // [slice_rows, qkv_stride]
+    int qkv_stride, int kv_col_offset,
+    const __nv_bfloat16* idx_k_norm_owned_slice,// [slice_rows, 128]
+    uint8_t* kv_cache,
+    uint8_t* idx_cache,
+    const uint32_t* page_table,
+    int slice_base, int slice_rows,
+    int n_full_macros, int q_tail,
+    int T_valid, int start_pos,
+    cudaStream_t stream);
+
 // Round 20 Bet 3: Local WideResidual write + Read1 RMSNorm on compact owner rows (ZERO RDMA after QP SMQA wo_full!)
 void launch_wide_write_read1_owned(
     __nv_bfloat16* wide_streams,            // [T, 3, D]
@@ -297,11 +321,48 @@ void launch_rdma_gdp_owner_wo_a8_rs(
     int T, float eps,
     cudaStream_t stream);
 
+// Round 31 P1 (FITQ2 TP=2 Owner Shared W2) & Round 32 Bet D (5C-PQ GDP wo_peer, K%128==0):
+// Peer-to-peer A8 intermediate swap (peer's owned rows -> contiguous dst)
+void launch_rdma_tp2_a8_peer_swap(
+    const RdmaDevChannel& ch,
+    const uint32_t* src_aq,
+    const float* src_asc,
+    const float* src_asum,
+    uint32_t* dst_aq,
+    float* dst_asc,
+    float* dst_asum,
+    int mb, int K,
+    cudaStream_t stream);
+
+// Round 32 Bet D (5C-PQ): Replicated-column BF16 row AllGather (e.g. idx_wk_wproj [N_owned, 136] -> [T, 136], cols%8==0)
+void launch_rdma_allgather_bf16_rows(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* src_owned,
+    __nv_bfloat16* dst_full,
+    int T, int cols,
+    cudaStream_t stream);
+
+// Round 32 Bet D (5C-PQ): Prepared-Query DSA exchange (local keep + peer swap in <=1920-row packets < 2 MiB)
+void launch_rdma_tp2_dsa_pq_exchange(
+    const RdmaDevChannel& ch,
+    const uint8_t* src_q_fp8,      // [n_wide_long, dsa_h * 128]
+    const float* src_weights,      // [n_wide_long, dsa_h]
+    uint8_t* dst_q_fp8,            // [n_dsa_own, dsa_h * 128]
+    float* dst_weights,            // [n_dsa_own, dsa_h]
+    const int32_t* d_local_src,    // [n_local]
+    const int32_t* d_local_dst,    // [n_local]
+    int n_local,
+    const int32_t* d_send_src,     // [n_xfer] (-1 = pad)
+    const int32_t* d_recv_dst,     // [n_xfer] (-1 = pad)
+    int n_xfer,
+    int dsa_h,
+    cudaStream_t stream);
+
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure A8 Row AG (ZERO shared_out RS!)
 void launch_rdma_wide_local_ag_a8(
     const RdmaDevChannel& ch,
     __nv_bfloat16* wide_streams,            // [T, 3, D]
-    const __nv_bfloat16* in_owned,          // [N_owned_padded, D] complete owner FFN output
+    const __nv_bfloat16* in_owned,          // [N_owned_padded, D] complete owner FFN output (or partial 0 if in_owned_c != nullptr)
     const __nv_bfloat16* write_logit,       // [3]
     const __nv_bfloat16* retention_logit,   // [3]
     float max_forget,
@@ -323,7 +384,10 @@ void launch_rdma_wide_local_ag_a8(
     cudaEvent_t* stripe_events = nullptr,
     int max_stripe_events = 0,
     cudaEvent_t last_pack_event = nullptr,
-    const __nv_bfloat16* in_owned_b = nullptr);
+    const __nv_bfloat16* in_owned_b = nullptr,
+    const __nv_bfloat16* in_owned_c = nullptr,
+    const int* stripe_end_macros = nullptr,
+    int n_stripe_ends = 0);
 
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure BF16 Row AG (non-GDP next block / final block)
 void launch_rdma_wide_local_ag_bf16(
@@ -343,7 +407,8 @@ void launch_rdma_wide_local_ag_bf16(
     cudaStream_t stream,
     size_t split_after_macros = 0,
     cudaEvent_t split_event = nullptr,
-    const __nv_bfloat16* in_owned_b = nullptr);
+    const __nv_bfloat16* in_owned_b = nullptr,
+    const __nv_bfloat16* in_owned_c = nullptr);
 
 // Round 5 Bet 1 (P7B): Chunked Overlapped AllGather of owner-computed MoE shortcut outputs
 //   - Packs [latent_owned (L BF16) | topk_ids_owned (top_k i32) | topk_wt_owned (top_k f32)]

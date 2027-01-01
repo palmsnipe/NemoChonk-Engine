@@ -56,6 +56,7 @@ LM_HEAD_QUANT="${LM_HEAD_QUANT:-mxfp8}"  # bf16 | mxfp8
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-524288}"     # 512k context per slot (shared dynamic Paged FP8 KV+Idx pool)
 MAX_SLOTS="${MAX_SLOTS:-8}"              # Concurrent sequence slots (continuous batching, R<=32)
 HTTP_WORKERS="${HTTP_WORKERS:-4}"        # Multiprocess SO_REUSEPORT HTTP/tokenizer workers
+NC_USE_SYSTEMD="${NC_USE_SYSTEMD:-auto}"      # auto | 1 | 0 (0 = setsid + pidfiles)
 MTP_STEPS="${MTP_STEPS:-3}"              # MTP speculative draft steps
 SKIP_PCA="${SKIP_PCA:-0}"
 
@@ -133,6 +134,7 @@ resolve_model_dir() {
     fi
   fi
   PCA_SIDECAR="${PCA_SIDECAR:-${MODEL_DIR}/nc_pca256.bin}"
+  WEIGHT_OVERLAY="${WEIGHT_OVERLAY:-}"
 }
 
 is_private_ipv4() {
@@ -184,8 +186,10 @@ primary_lan_addr() {
 
 health_host() {
   local h="${HOST}"
-  if [[ "${h}" == "0.0.0.0" || "${h}" == "::" ]]; then
+  if [[ "${h}" == "0.0.0.0" ]]; then
     h="127.0.0.1"
+  elif [[ "${h}" == "::" ]]; then
+    h="[::1]"
   elif [[ "${h}" == *:* && "${h}" != \[*\] ]]; then
     h="[${h}]"
   fi

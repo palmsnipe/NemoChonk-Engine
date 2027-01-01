@@ -136,7 +136,7 @@ ensure_model_downloaded() {
   fi
 
   if [[ "${AUTO_DOWNLOAD:-1}" == "0" ]]; then
-    die "Checkpoint incomplete in ${dest} (shards=$(flash_model_progress "${dest}")). Run: ./start-flash-tp4.sh download"
+    die "Checkpoint incomplete in ${dest} (shards=$(flash_model_progress "${dest}")). Run: ./start-nano-tp2.sh download or ./start-flash-tp4.sh download"
   fi
 
   # If a background download is already running, wait for it instead of launching a duplicate.
@@ -192,21 +192,74 @@ ensure_pca_sidecar() {
   if [[ "${MTP_STEPS}" -le 0 || "${SKIP_PCA}" == "1" ]]; then
     return 0
   fi
-  if [[ -f "${PCA_SIDECAR}" ]]; then
-    return 0
+  # Rank 0 bind-mounts MODEL_DIR at /model read-only. A sidecar that lives
+  # anywhere else is invisible to --pca-sidecar /model/<basename>.
+  local model_dir="${MODEL_DIR%/}"
+  local dest="${model_dir}/$(basename "${PCA_SIDECAR:-nc_pca256.bin}")"
+  if [[ -n "${PCA_SIDECAR:-}" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" != "${model_dir}/"* ]]; then
+    log "Copying PCA sidecar into the model mount: ${PCA_SIDECAR} -> ${dest}"
+    cp -n "${PCA_SIDECAR}" "${dest}" || true
   fi
-  local fallback="${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview/nc_pca256.bin"
-  if [[ -f "${fallback}" && "${PCA_SIDECAR}" != "${fallback}" ]]; then
-    log "Copying PCA-256 sidecar from ${fallback} -> ${PCA_SIDECAR}"
-    cp -n "${fallback}" "${PCA_SIDECAR}" || true
-    return 0
+  local -a candidates=()
+  if [[ -n "${PCA_SIDECAR:-}" ]]; then
+    candidates+=("${dest}")
   fi
-  if [[ "${FITQ}" != "1" && -f "${ROOT}/scripts/build_pca_head.py" ]]; then
-    log "Building PCA-256 MTP draft head sidecar -> ${PCA_SIDECAR}..."
-    "${PY_BIN}" "${ROOT}/scripts/build_pca_head.py" \
-      --model-dir "${MODEL_DIR}" --out "${PCA_SIDECAR}" --rank 256 || warn "PCA sidecar build failed; continuing without it."
+  if [[ "${FITQ:-0}" == "1" && "${TP:-4}" == "2" && "${NANO_TP2:-0}" != "1" ]]; then
+    candidates+=(
+      "${model_dir}/nc_pca256_cov.bin"
+      "${model_dir}/nc_pca256.bin"
+    )
   else
-    warn "PCA sidecar missing at ${PCA_SIDECAR}; continuing without it (set SKIP_PCA=1 to silence)."
+    candidates+=(
+      "${dest}"
+      "${model_dir}/nc_pca256.bin"
+      "${model_dir}/nc_pca256_cov.bin"
+    )
+  fi
+  if [[ "${NANO_TP2:-0}" != "1" ]]; then
+    if [[ "${DERISKED:-0}" == "1" ]]; then
+      candidates+=("${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw/nc_pca256_cov.bin")
+    else
+      candidates+=(
+        "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw/nc_pca256_cov.bin"
+        "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview/nc_pca256.bin"
+      )
+    fi
+  fi
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    [[ -f "${candidate}" ]] || continue
+    # If the sidecar already lives inside MODEL_DIR, use it directly without copying
+    # (works on read-only model mounts and avoids duplicating ~68 MiB).
+    if [[ "${candidate}" == "${model_dir}/"* ]]; then
+      PCA_SIDECAR="${candidate}"
+      export PCA_SIDECAR
+      log "Using PCA sidecar ${PCA_SIDECAR}"
+      return 0
+    fi
+    log "Copying PCA sidecar from ${candidate} -> ${dest}"
+    cp -n "${candidate}" "${dest}" || true
+    if [[ -f "${dest}" ]]; then
+      PCA_SIDECAR="${dest}"
+      export PCA_SIDECAR
+      log "Using PCA sidecar ${PCA_SIDECAR}"
+      return 0
+    fi
+  done
+  if [[ -f "${ROOT}/scripts/build_pca_head.py" ]]; then
+    if ! "${PY_BIN}" -c "import numpy" >/dev/null 2>&1; then
+      warn "Cannot import numpy in ${PY_BIN}; automatic PCA sidecar construction is skipped. Run ./scripts/setup_wsl.sh on the head node."
+      return 0
+    fi
+    log "Building PCA-256 MTP draft head sidecar -> ${dest}..."
+    "${PY_BIN}" "${ROOT}/scripts/build_pca_head.py" \
+      --model-dir "${MODEL_DIR}" --out "${dest}" --rank 256 || warn "PCA sidecar build failed; continuing without it."
+    if [[ -f "${dest}" ]]; then
+      PCA_SIDECAR="${dest}"
+      export PCA_SIDECAR
+    fi
+  else
+    warn "PCA sidecar missing at ${dest} (also checked ${model_dir}/nc_pca256_cov.bin). Continuing without the draft shortlist (set SKIP_PCA=1 to silence)."
   fi
 }
 
@@ -254,12 +307,12 @@ show_status() {
     fi
   done
 
-  # HTTP frontend
-  if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
-    st="$(systemctl --user is-active nemochonk-flash-tp4-http 2>/dev/null || true)"
-    echo "http      : nemochonk-flash-tp4-http (${st:-inactive})"
-  elif [[ -f "${RUN_DIR}/http.pid" ]] && kill -0 "$(cat "${RUN_DIR}/http.pid")" 2>/dev/null; then
+  # HTTP frontend (setsid+pidfile first; systemd user unit fallback)
+  if [[ -f "${RUN_DIR}/http.pid" ]] && kill -0 "$(cat "${RUN_DIR}/http.pid")" 2>/dev/null; then
     echo "http      : active (PID $(cat "${RUN_DIR}/http.pid"))"
+  elif command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]] && systemctl --user is-active --quiet "${HTTP_UNIT_NAME}" 2>/dev/null; then
+    st="$(systemctl --user is-active "${HTTP_UNIT_NAME}" 2>/dev/null || true)"
+    echo "http      : ${HTTP_UNIT_NAME} (${st:-active})"
   else
     echo "http      : inactive"
   fi
@@ -329,6 +382,7 @@ esac
 # --- Main TP=4 cluster launch -----------------------------------------------------------------------------------------
 [[ "${TP}" == "4" || "${TP}" == "2" ]] || die "TP must be 4 (default: spark5..spark8) or 2, got: ${TP}"
 if [[ "${NC_TP2_SHARD:-0}" == 1 ]]; then
+  [[ "${NC_SPARK_ATTIC:-0}" == 0 ]] || die "NC_TP2_SHARD already uses spark-attic for KV. Saved-state backing cannot share that allocation."
   [[ "$TP" == 2 && "$FITQ" == 1 && "$MAX_SLOTS" == 4 && "$MAX_SEQ_LEN" == 1048576 ]] ||
     die "Sharded KV requires Flash FITQ2 TP2 with 4 slots and 1M per slot"
   [[ "$MEM_CHECK" == 1 && "$MEM_NEED_GIB" =~ ^[0-9]+$ && "$MEM_NEED_GIB" -ge 117 &&
@@ -346,8 +400,18 @@ fi
 command -v docker >/dev/null 2>&1 || die "docker is not installed on $(hostname)."
 
 USE_SYSTEMD=0
-if command -v systemd-run >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
-  USE_SYSTEMD=1
+if [[ "${NC_USE_SYSTEMD:-auto}" != "0" ]] && command -v systemd-run >/dev/null 2>&1 && \
+   [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
+  if [[ "${NC_USE_SYSTEMD:-auto}" == "1" ]]; then
+    USE_SYSTEMD=1
+  else
+    _nc_user="${USER:-$(id -un)}"
+    _nc_linger="$(loginctl show-user "${_nc_user}" -p Linger --value 2>/dev/null || true)"
+    if [[ "${_nc_linger}" == "yes" || -f "/var/lib/systemd/linger/${_nc_user}" ]]; then
+      USE_SYSTEMD=1
+    fi
+    unset _nc_user _nc_linger
+  fi
 fi
 
 # Engine CLI arguments (TP=4 contract for nemochonk_engine):
@@ -366,7 +430,9 @@ COMMON_ENGINE_ARGS=(
   --mtp "${MTP_STEPS}"
   --max-batch "${MAX_BATCH:-8192}"
 )
-if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" ]]; then
+# Only pre-attach --pca-sidecar if the file already lives inside MODEL_DIR (mounted at /model);
+# otherwise ensure_pca_sidecar() will locate/copy/build it into MODEL_DIR and attach the flag.
+if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" == "${MODEL_DIR%/}/"* ]]; then
   COMMON_ENGINE_ARGS+=(--pca-sidecar "${MODEL_MOUNT}/$(basename "${PCA_SIDECAR}")")
 fi
 
@@ -399,6 +465,13 @@ DOCKER_RUN_COMMON=(
   --ulimit core=0
 )
 [[ ! -e /dev/infiniband ]] || DOCKER_RUN_COMMON+=(--device /dev/infiniband)
+# NC_SPARK_ATTIC=1 keeps the saved prompt states in the display carveout that atticd lends (both ranks).
+# atticd's socket and key are root only, so rank 0 runs as root too (the worker rank always did).
+if [[ "${NC_SPARK_ATTIC:-0}" == "1" ]]; then
+  DOCKER_RUN_COMMON+=(-v /run/spark-attic:/run/spark-attic -v /etc/spark-attic/key:/etc/spark-attic/key:ro
+    -e NC_SPARK_ATTIC=1 -e SPARK_ATTIC_KEY_FILE=/etc/spark-attic/key)
+  RANK0_USER="0:0"
+fi
 
 r0_opts=(--pid=host --user "${RANK0_USER:-$(id -u):$(id -g)}")
 r0_prefix=()
@@ -515,10 +588,12 @@ fi
 
 print_banner
 
+tp4_check_frontend_deps
+
 # 1. Auto-download checkpoint (and PCA sidecar) if missing
 ensure_model_downloaded
 ensure_pca_sidecar
-if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" ]]; then
+if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" == "${MODEL_DIR%/}/"* ]]; then
   _has_pca=0
   for _arg in "${COMMON_ENGINE_ARGS[@]}"; do
     [[ "${_arg}" == "--pca-sidecar" ]] && _has_pca=1
@@ -567,12 +642,19 @@ rm -f "${SOCK_PATH}"
 for i in $(worker_ids | sort -rn); do
   tp4_rank_env "${i}"
   tp4_worker_mounts "${i}"
+  w_extra_var="RANK${i}_EXTRA_DOCKER_ARGS"
+  w_wrap_var="RANK${i}_WRAP"
+  w_extra=()
+  if [[ -n "${!w_extra_var:-}" ]]; then read -r -a w_extra <<< "${!w_extra_var}"; fi
+  w_wrap=()
+  if [[ -n "${!w_wrap_var:-}" ]]; then read -r -a w_wrap <<< "${!w_wrap_var}"; fi
   wcmd=(docker run -d --name "${CONTAINER_NAME}" --init --restart=no
         "${DOCKER_RUN_COMMON[@]}"
         "${RANK_ENV[@]}"
         "${WMOUNTS[@]}"
+        "${w_extra[@]}"
         "${TP4_IMAGE}"
-        /opt/nemochonk/bin/nemochonk_engine --rank "${i}" "${COMMON_ENGINE_ARGS[@]}")
+        "${w_wrap[@]}" /opt/nemochonk/bin/nemochonk_engine --rank "${i}" "${COMMON_ENGINE_ARGS[@]}")
   log "Launching rank ${i} on $(whost "${i}") (NFS volume ${NFS_MODEL_VOLUME})..."
   if ! wssh_n "${i}" "${wcmd[@]}" >/dev/null; then
     NC_HOLDING_LOCK=1 ARCHIVE_ON_STOP=0 "${ROOT}/stop-flash-tp4.sh" >/dev/null 2>&1 || true
@@ -632,7 +714,7 @@ if [[ "${USE_SYSTEMD}" == "1" ]]; then
   for var in "${HTTP_ENV_VARS[@]}"; do
     [[ -n "${!var:-}" ]] && HTTP_ENV_ARGS+=(--setenv="${var}=${!var}")
   done
-  systemd-run --user --unit=nemochonk-flash-tp4-http --collect \
+  systemd-run --user --unit="${HTTP_UNIT_NAME}" --collect \
     "${HTTP_ENV_ARGS[@]}" \
     --property="StandardOutput=file:${RUN_DIR}/http.log" \
     --property="StandardError=file:${RUN_DIR}/http.log" \
@@ -653,7 +735,7 @@ if command -v curl >/dev/null 2>&1; then
       break
     fi
     if [[ "${USE_SYSTEMD}" == "1" ]]; then
-      if ! systemctl --user is-active --quiet nemochonk-flash-tp4-http; then
+      if ! systemctl --user is-active --quiet "${HTTP_UNIT_NAME}"; then
         tail -n 40 "${RUN_DIR}/http.log" || true
         die "HTTP unit exited early."
       fi
@@ -673,6 +755,6 @@ fi
 
 run_smoke_test "${HEALTH_URL}" || true
 
-log "NemoChonk-Flash-422B TP=${TP} LIVE on http://${HOST}:${PORT} (LAN: http://${LAN_IP}:${PORT})"
+log "${MODEL_NAME} TP=${TP} LIVE on http://${HOST}:${PORT} (LAN: http://${LAN_IP}:${PORT})"
 log "Cluster: $(hostname) (rank 0, NFS :${NFS_PORT}) + $(active_workers ', ') (ranks 1-$((TP - 1)), NFS vol ${NFS_MODEL_VOLUME})"
 log "Logs   : docker logs -f ${CONTAINER_NAME}  |  ${RUN_DIR}/http.log"
