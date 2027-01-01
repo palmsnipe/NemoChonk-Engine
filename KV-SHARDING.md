@@ -33,6 +33,12 @@ DRY_RUN=1 ./start-flash-fitq-tp2.sh
 
 For 3M, change both `NC_KV_POOL_PAGES=12288` and `MAX_BATCH=16384`. Use a separate shell for the standard unsharded launcher.
 
+## Flash TP2 v0.5.0
+
+The [v0.5.0 benchmark profile](benchmarks/flash-tp2/mia-d791b4d/#profiles-and-checks) uses the 4M settings above plus compact scratch, a 12,288-token prefill batch and the performance switches listed in that report. Set them in the same shell before the dry run. Keep the external watchdogs active on both hosts. For an upgrade, stop inference before rebuilding, deploy the same binary on both ranks and update the HTTP server. The 3.5 bpw weights are unchanged.
+
+Leave `NC_SPARK_ATTIC` unset for sharded KV. With `NC_TP2_SHARD=1`, both ranks already borrow 2,044 MiB each from spark-attic for KV. The upstream flag requests a second allocation for saved prompt states and the launcher rejects that combination. The sharded profile retains 16 prompt states in ordinary memory. Check the logs on both ranks for the display KV mapping and 16,384 physical pages.
+
 ## Experimental prefill options
 
 Apply these switches to the guarded 4M configuration above. All three are off by default.

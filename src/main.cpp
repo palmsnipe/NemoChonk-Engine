@@ -1,8 +1,10 @@
 #include "nc_config.h"
 #include "nc_engine.h"
+#include "nc_line_reader.h"
 #include "nc_shm_ring.h"
 #include "nc_weights.h"
 
+#include <sys/stat.h>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -11,7 +13,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -57,6 +62,30 @@ std::string extract_json_str(const std::string& line, const std::string& key) {
     auto e = line.find('"', p + 1);
     if (e == std::string::npos) return "";
     return line.substr(p + 1, e - p - 1);
+}
+
+// Parse a JSON string value with full escape decoding (e.g. embedded JSON schema).
+bool extract_json_escaped_str(const std::string& line, const std::string& key, std::string& out) {
+    std::string pat = "\"" + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return false;
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    p = line.find('"', p + 1);
+    if (p == std::string::npos) return false;
+    size_t e = p + 1;
+    while (e < line.size()) {
+        if (line[e] == '\\') { e += 2; continue; }
+        if (line[e] == '"') break;
+        ++e;
+    }
+    if (e >= line.size()) return false;
+    nc::JVal v;
+    if (!nc::JParser::parse(std::string_view(line.data() + p, e - p + 1), v) || v.kind != nc::JVal::JStr) {
+        return false;
+    }
+    out = std::move(v.s);
+    return true;
 }
 
 double extract_json_num(const std::string& line, const std::string& key, double def) {
@@ -390,6 +419,18 @@ private:
     std::vector<int> dirty_fds_;
 };
 
+// A root engine container (spark-attic) must leave its socket and image ring usable by the web server's
+// user: both get the owner of the socket's folder. Modes are unchanged.
+void give_to_folder_owner(const char* path, const std::string& sock_path) {
+    if (geteuid() != 0) return;
+    const size_t cut = sock_path.rfind('/');
+    const std::string dir = (cut == std::string::npos) ? "." : (cut == 0 ? "/" : sock_path.substr(0, cut));
+    struct stat st{};
+    if (stat(dir.c_str(), &st) != 0 || chown(path, st.st_uid, st.st_gid) != 0) {
+        std::fprintf(stderr, "[engine] chown %s: %s\n", path, std::strerror(errno));
+    }
+}
+
 void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock_path) {
     std::signal(SIGPIPE, SIG_IGN);
     unlink(sock_path.c_str());
@@ -406,6 +447,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
         close(srv);
         std::exit(EXIT_FAILURE);
     }
+    give_to_folder_owner(addr.sun_path, sock_path);
     if (listen(srv, 256) != 0) {
         std::perror("listen");
         close(srv);
@@ -414,6 +456,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     char shm_name[128] = {};
     nc_shm_ring_name_from_sock(sock_path.c_str(), shm_name, sizeof(shm_name));
     nc_shm_ring_t* shm_ring = nc_shm_ring_create(shm_name);
+    if (shm_ring) give_to_folder_owner((std::string("/dev/shm") + shm_name).c_str(), sock_path);
     std::printf("[daemon] Listening on Unix socket: %s (max_slots=%d concurrent sessions, shm_ring=%s)\n",
                 sock_path.c_str(), engine.max_slots(), shm_ring ? shm_name : "disabled");
     std::fflush(stdout);
@@ -438,13 +481,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
             // Spawn lightweight reader thread so large prompt uploads never block accept() or /health!
             std::thread([&, cli]() {
                 std::string req;
-                char buf[8192];
-                while (true) {
-                    ssize_t n = read(cli, buf, sizeof(buf));
-                    if (n <= 0) break;
-                    req.append(buf, static_cast<size_t>(n));
-                    if (req.find('\n') != std::string::npos) break;
-                }
+                nc::read_request_line([cli](char* p, size_t n) { return read(cli, p, n); }, req);
 
                 if (req.empty()) {
                     close(cli);
@@ -457,7 +494,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     std::ostringstream os;
                     os << "{\"status\":\"ok\",\"device\":\"" << engine.device().name
                        << "\",\"sm\":\"" << engine.device().sm_major << "." << engine.device().sm_minor
-                       << "\",\"vision\":" << ((engine.weights().vision && engine.weights().vision->loaded) ? "true" : "false")
+                       << "\",\"vision\":" << (engine.has_vision() ? "true" : "false")
                        << ",\"max_slots\":" << m.max_slots
                        << ",\"direct_suffix_max\":" << (flash_tp2 ? 3 : 2)
                        << ",\"active_sessions\":" << m.active_sessions
@@ -476,7 +513,80 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
                        << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
+                       << ",\"gpu_prefill_us_total\":" << m.gpu_prefill_us_total
+                       << ",\"gpu_decode_us_by_b\":[";
+                    for (int i = 0; i < nc::GPU_DECODE_BUCKETS; ++i) {
+                        if (i != 0) os << ',';
+                        os << m.gpu_decode_us_by_b[i];
+                    }
+                    os << "]"
+                       << ",\"gpu_idle_us_total\":" << m.gpu_idle_us_total
+                       << ",\"gpu_overhead_us_total\":" << m.gpu_overhead_us_total
+                       << ",\"graph_capture_us_total\":" << m.graph_capture_us_total
+                       << ",\"graph_capture_count_total\":" << m.graph_capture_count_total
+                       << ",\"mtp_cycles_total\":" << m.mtp_cycles_total
+                       << ",\"copy_draft_proposed_total\":" << m.copy_draft_proposed
+                       << ",\"decode_steps_total\":" << m.decode_steps_total
+                       << ",\"decode_rows_total\":" << m.decode_rows_total
+                       << ",\"decode_gpu_us_total\":" << m.decode_gpu_us_total
+                       << ",\"decode_step_us_total\":" << m.decode_step_us_total
                        << "}\n";
+                    send_all(cli, os.str());
+                    close(cli);
+                    return;
+                }
+
+                if (req.find("\"score\"") != std::string::npos && extract_json_num(req, "score", 0) != 0) {
+                    const std::vector<int> pids = extract_json_int_array(req, "prompt_ids");
+                    const int n = static_cast<int>(pids.size());
+                    const int vocab = engine.vocab_size();
+                    const int max_seq = engine.max_seq_len();
+                    if (n < 2 || n >= max_seq) {
+                        send_all(cli, "{\"ok\":false,\"error\":\"prompt_ids must hold 2 to max_seq_len-1 tokens\"}\n");
+                        close(cli);
+                        return;
+                    }
+                    for (int id : pids) {
+                        if (id < 0 || id >= vocab) {
+                            send_all(cli, "{\"ok\":false,\"error\":\"token id out of vocabulary range\"}\n");
+                            close(cli);
+                            return;
+                        }
+                    }
+                    auto sink = std::make_shared<nc::PromptScoreSink>();
+                    sink->nll.assign(static_cast<size_t>(n - 1), std::numeric_limits<float>::quiet_NaN());
+                    sink->top.assign(static_cast<size_t>(n - 1), -1);
+                    auto done = std::make_shared<std::promise<nc::GenerationStats>>();
+                    auto got  = done->get_future();
+                    nc::ConcurrentRequest sreq;
+                    sreq.score_sink = sink;
+                    sreq.prompt_ids = pids;
+                    sreq.params.max_tokens = 1;
+                    sreq.params.temperature = 0.0f;
+                    sreq.params.greedy = true;
+                    sreq.on_token = [](int) { return true; };
+                    sreq.on_done  = [done](const nc::GenerationStats& st) { done->set_value(st); };
+                    engine.enqueue_request(std::move(sreq));
+                    const nc::GenerationStats st = got.get();
+                    if (st.error) {
+                        send_all(cli, "{\"ok\":false,\"error\":\"" + std::string(st.error) + "\"}\n");
+                        close(cli);
+                        return;
+                    }
+                    std::ostringstream os;
+                    os << std::setprecision(9) << "{\"ok\":true,\"prompt_tokens\":" << n
+                       << ",\"cached_tokens\":" << st.cached_tokens
+                       << ",\"prefill_ms\":" << st.prefill_ms << ",\"nll\":[";
+                    for (size_t i = 0; i < sink->nll.size(); ++i) {
+                        if (i) os << ',';
+                        os << sink->nll[i];
+                    }
+                    os << "],\"top\":[";
+                    for (size_t i = 0; i < sink->top.size(); ++i) {
+                        if (i) os << ',';
+                        os << sink->top[i];
+                    }
+                    os << "]}\n";
                     send_all(cli, os.str());
                     close(cli);
                     return;
@@ -527,9 +637,23 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         creq.cache_before_suffix = 3;
                     }
                 }
+                const bool in_think_req = extract_json_num(req, "in_think", 0) != 0;
                 if (think_ids.size() == 2) {
                     creq.think_budget.init(static_cast<int>(extract_json_num(req, "thinking_budget", 0)),
-                                           think_ids[0], think_ids[1], extract_json_num(req, "in_think", 0) != 0);
+                                           think_ids[0], think_ids[1], in_think_req);
+                }
+                if (req.find("\"json_schema\"") != std::string::npos) {
+                    std::string schema_str;
+                    const int think_close_id = (think_ids.size() == 2) ? think_ids[1] : -1;
+                    const int think_open_id =
+                        nc::json_constraint_think_open_id(creq.prompt_ids, think_ids, in_think_req);
+                    if (!extract_json_escaped_str(req, "json_schema", schema_str) ||
+                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2,
+                                                   think_open_id)) {
+                        send_all(cli, "{\"error\":\"invalid or unsupported json_schema\"}\n");
+                        close(cli);
+                        return;
+                    }
                 }
 
                 if (use_async) {
@@ -616,6 +740,8 @@ void print_usage(const char* prog) {
         "Usage: %s --model-dir <path> [options]\n\n"
         "Options:\n"
         "  --model-dir <path>      Directory containing consolidated-*.safetensors & params.json\n"
+        "  --weight-overlay <path> Optional .safetensors overlay (or dir with overlay.safetensors)\n"
+        "  --device <ID>           CUDA device ordinal to bind (default: 0, or NC_CUDA_DEVICE)\n"
         "  --tp <N>                Tensor-parallel world size: 1 (default), 2, or 4\n"
         "  --rank <R>              Tensor-parallel rank in 0..tp-1 (default: 0)\n"
         "  --master <IP>           Rank-0 bootstrap master IP (default: 127.0.0.1)\n"
@@ -649,10 +775,12 @@ int main(int argc, char** argv) {
     bool run_bench = false;
     int bench_prompt_len = 2048;
 
+    if (const char* e = std::getenv("NC_CUDA_DEVICE"))    rt.cuda_device    = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_WORLD"))       rt.tp_world       = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_RANK"))        rt.tp_rank        = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_MASTER"))      rt.tp_master      = e;
     if (const char* e = std::getenv("NC_TP_MASTER_PORT")) rt.tp_master_port = std::atoi(e);
+    if (const char* e = std::getenv("NC_ADAPTER_PATH"))   rt.adapter_path   = e;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -661,11 +789,14 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model-dir")           rt.model_dir = next_arg();
+        else if (a == "--weight-overlay") rt.weight_overlay_path = next_arg();
+        else if (a == "--device")         rt.cuda_device = std::stoi(next_arg());
         else if (a == "--tp")             rt.tp_world = std::stoi(next_arg());
         else if (a == "--rank")           rt.tp_rank = std::stoi(next_arg());
         else if (a == "--master")         rt.tp_master = next_arg();
         else if (a == "--master-port")    rt.tp_master_port = std::stoi(next_arg());
         else if (a == "--pca-sidecar")    rt.pca_sidecar_path = next_arg();
+        else if (a == "--adapter")        rt.adapter_path = next_arg();
         else if (a == "--gdp-quant")      rt.gdp_quant = parse_quant(next_arg());
         else if (a == "--lm-head-quant")  rt.lm_head_quant = parse_quant(next_arg());
         else if (a == "--trunk-quant")    rt.trunk_quant = parse_quant(next_arg());

@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "nc_config.h"
+#include "nc_fused_multi.h"
 
 #define NC_CUDA_CHECK(call)                                                      \
     do {                                                                         \
@@ -64,6 +65,20 @@ struct LinearWeight {
     __nv_bfloat16* bf16_shadow = nullptr; // Round 3 Bet 1A: optional VRAM-gated pre-dequant BF16 shadow (M > 16)
     uint8_t* scale_lt          = nullptr; // Round 3 Bet 1B: optional 128x4 cuBLASLt MXFP8 tiled scales (M > 16)
     bool mx8_rebase_ok         = false;   // Round 8 W1B: certified all UE8M0 scales in {0} U [10,142] & finite FP8
+    // Round 4: Lossless decode-only MXFP8 sidecars (prefill retains raw data/scale/scale_lt)
+    void*    mx8_sb_tiles      = nullptr; // SbTileK128 [N/32, K/128] (3584 B/tile) for K=3072, N%32==0
+    uint8_t* mx8_sb_meta       = nullptr; // [N, 128]: base, 2b deltas, n_exc (255=raw fallback), 68x12b pos
+    uint8_t* mx8_kmaj_data     = nullptr; // [K/32, 32, N] for reduction-preserving sparse dense_w2
+    uint8_t* mx8_kmaj_scale    = nullptr; // [K/32, N] for reduction-preserving sparse dense_w2
+    // Round 5: Lossless 12-bit BF16 SoA decode sidecars (prefill retains raw BF16)
+    void*    bf16_p12_tiles    = nullptr; // Bf16P12Tile [N/32, K/128] (6144 B/tile)
+    uint8_t* bf16_p12_meta     = nullptr; // Bf16P12Meta [N] (32 B/row, 0..6 exc, 255=raw fallback)
+    // Round 34 D1: Lossless 12-bit row-contiguous BF16 decode sidecars (arbitrary N, K%128==0, 0-ULP)
+    uint8_t* p12r_ms           = nullptr; // [p12r_rows, K] (sign + 7b mantissa)
+    uint8_t* p12r_e4           = nullptr; // [p12r_rows, K/2] (2x 4b exp delta from base_exp)
+    uint8_t* p12r_meta         = nullptr; // Bf16P12Meta [p12r_rows] (32 B/row, folded tile mask)
+    int      p12r_row0         = 0;       // start row in W covered by p12r (for rank-local TP shards)
+    int      p12r_rows         = 0;       // number of rows covered by p12r (0 = disabled)
 
     // Native FITQ 2.0 fields (active iff mode == WeightQuantMode::FITQ2):
     //   data            : uint32_t* streams repacked to output_major [N/16, K/16, W]
@@ -82,6 +97,9 @@ struct LinearWeight {
         if (mode == WeightQuantMode::BF16)  return static_cast<size_t>(N) * K * 2;
         if (mode == WeightQuantMode::MXFP8) return static_cast<size_t>(N) * K;
         if (mode == WeightQuantMode::FITQ2) {
+            if (fitq_code == FitqCode::PLAIN8 || (data == nullptr && fitq_optc_shadow != nullptr)) {
+                return static_cast<size_t>(N) * static_cast<size_t>(K);
+            }
             return static_cast<size_t>(N / 16) * static_cast<size_t>(K / 16) *
                    static_cast<size_t>(fitq_tile_words(fitq_code)) * sizeof(uint32_t);
         }
@@ -107,6 +125,33 @@ struct alignas(128) W2StripeK32 {
 };
 static_assert(sizeof(W2StripeK32) == 4352, "W2StripeK32 must be exactly 4352 bytes (34 x 128B)");
 
+// Round 5: Lossless 12-bit BF16 SoA tile (32 rows x 128 cols: 8,192 B raw -> 6,144 B = -25.0%!).
+struct alignas(128) Bf16P12Tile {
+    uint8_t ms[32][128]; // bit 7 = sign, bits 6..0 = mantissa (100% 128B bursts)
+    uint8_t e4[32][64];  // packed 2x 4-bit exponent offset from row base_exp
+};
+static_assert(sizeof(Bf16P12Tile) == 6144, "Bf16P12Tile must be exactly 6144 bytes (48 x 128B)");
+
+struct alignas(32) Bf16P12Meta {
+    uint8_t  base_exp;       // exponent base in [0..239]
+    uint8_t  n_exc;          // 0..6 exceptions, or 255 = raw BF16 fallback
+    uint16_t pad;
+    uint32_t exc_tile_mask;  // bit (col >> 7) set iff an exception lies in tile ti
+    uint16_t exc_pos[6];     // column index 0..K-1
+    uint16_t exc_val[6];     // exact raw BF16 bit pattern
+};
+static_assert(sizeof(Bf16P12Meta) == 32, "Bf16P12Meta must be exactly 32 bytes");
+
+// Per-expert metadata for ragged / mixed-code FITQ 2.0 routed MoE layers (32 bytes/expert)
+struct alignas(32) FitqExpertMeta {
+    uint64_t w1_stream_off = 0; // uint32 word offset into flat fitq_w1_streams
+    uint64_t w2_stream_off = 0; // uint32 word offset into flat fitq_w2_streams
+    uint32_t h_off         = 0; // element offset into flat fitq_w1_srow (/32 for w1_sign_out & w2_sign_in)
+    uint16_t h_local       = 0; // local hidden_dim for this expert (multiple of 128)
+    uint8_t  w1_code       = 0; // FitqCode
+    uint8_t  w2_code       = 0; // FitqCode
+};
+
 // Stacked MXFP4 routed expert weights for one MoE layer:
 //   w1_data   : [E, N=4096, K/2=384]   uint8 (packed 2x FP4 E2M1)
 //   w1_scale  : [E, N=4096, K/32=24]   uint8 (UE8M0)
@@ -119,20 +164,29 @@ struct MoeRoutedWeights {
     uint8_t* w2_data       = nullptr;
     uint8_t* w2_scale      = nullptr;
     int num_experts        = 512;
-    int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local)
+    int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local, or max_h_local when ragged)
     int latent_dim         = 768;  // expert_latent_dim
     W2StripeK32* w2_kmajor = nullptr;
+    // Round 3: Lossless packed UE8M0 scale sidecars for decode (prefill keeps raw w1_scale / w2_kmajor.scale)
+    uint64_t* w1_sc2_u64   = nullptr; // [E, H_local]: bits[7:0]=base, bits[8+2*k+1:8+2*k]=s[k]-base (span<=3)
+    uint8_t*  w2_sc4_pk    = nullptr; // [E, L/256, H_local/32, 128]: contiguous 4-bit deltas per lean128 thread
+    uint32_t* w2_sc4_meta  = nullptr; // [E, L/256, H_local/32]: bits[7:0]=base (span<=15)
 
-    // Native FITQ 2.0 routed MoE experts (fq3p5, output_major [E, N/16, K/16, 28]):
-    bool      is_fitq2         = false;
-    uint32_t* fitq_w1_streams  = nullptr; // [E, H_local/16, L/16, 28]
-    float*    fitq_w1_srow     = nullptr; // [E, H_local] (pre-multiplied by unit)
-    uint32_t* fitq_w1_sign_in  = nullptr; // [L/32] (shared across all E experts)
-    uint32_t* fitq_w1_sign_out = nullptr; // [E, H_local/32]
-    uint32_t* fitq_w2_streams  = nullptr; // [E, L/16, H_local/16, 28]
-    float*    fitq_w2_srow     = nullptr; // [E, L] (pre-multiplied by unit)
-    uint32_t* fitq_w2_sign_in  = nullptr; // [E, H_local/32] (per-expert!)
-    uint32_t* fitq_w2_sign_out = nullptr; // [E, L/32]
+    // Native FITQ 2.0 routed MoE experts:
+    //   Uniform mode (fitq_expert_meta == nullptr): fq3p5, output_major [E, H_local/16, L/16, 28]
+    //   Ragged/mixed-code mode (fitq_expert_meta != nullptr): tightly packed flat pools indexed by FitqExpertMeta[E]
+    bool            is_fitq2          = false;
+    uint32_t*       fitq_w1_streams   = nullptr;
+    float*          fitq_w1_srow      = nullptr;
+    uint32_t*       fitq_w1_sign_in   = nullptr; // [L/32] (shared across all E experts)
+    uint32_t*       fitq_w1_sign_out  = nullptr;
+    uint32_t*       fitq_w2_streams   = nullptr;
+    float*          fitq_w2_srow      = nullptr; // [E, L] (pre-multiplied by each expert's w2 unit)
+    uint32_t*       fitq_w2_sign_in   = nullptr;
+    uint32_t*       fitq_w2_sign_out  = nullptr; // [E, L/32]
+    FitqExpertMeta* fitq_expert_meta  = nullptr; // [E] non-null iff ragged/mixed-code FITQ2 experts
+    int             fitq_max_w_words  = 28;      // max tile words across all experts in this layer
+    int             top_k             = 10;      // Effective routing top_k for this layer (trunk vs MTP)
 };
 
 // Wide residual connection parameters (num_streams = 3)
@@ -148,6 +202,7 @@ struct GdpLayerWeights {
     LinearWeight w_decay_beta;  // Stacked [w_decay(24), w_beta(72)] -> [96, 3072] (always BF16)
     LinearWeight w_decay_beta_full; // Round 20 Bet 1 (FITQ2 TP=4): full rank-grouped [160, 5632] BF16 for owner decay_beta
     LinearWeight wo;            // [3072, 1536]
+    LinearWeight wo_peer;       // Round 32 Bet D (FITQ2 TP=2, 12 pre-SMQA gdp_only blocks): complementary K-shard [5632, 1280] FQ5
     LinearWeight wo_full;       // Round 23 Bet 2 (FITQ2 TP=4, 12 pre-QP_SMQA blocks): full [5632, 2560] FQ5 for owner wo
     __nv_bfloat16* conv_weight = nullptr; // Stacked [q_conv(3072), k_conv(9216), v_conv(4608)] x 4 -> [16896, 4]
     __nv_bfloat16* A_log       = nullptr; // [24]
@@ -157,7 +212,8 @@ struct GdpLayerWeights {
 
 // Per-layer DSA Indexer + Sparse MQA weights (8 main layers + 1 MTP layer)
 struct SparseMqaLayerWeights {
-    LinearWeight wqkv;          // Stacked [wq(4096), wk(256), wv(256)] -> [4608, 3072]
+    LinearWeight wqkv;          // Stacked [wq(4096), wk(256), wv(256)] -> [4608, 3072], OR wq-only [4096, 5632] when wkv_bf16 != nullptr
+    LinearWeight wkv_bf16;      // Optional exact BF16 [wk(256), wv(256)] -> [512, 5632] when wq is FITQ2 and wk/wv are exact BF16
     LinearWeight wo;            // [3072, 4096]
     LinearWeight wqkv_full;     // Round 20 Bet 3 (FITQ2 TP=4): full [8704, 5632] (32 Q + K + V) for QP SMQA
     LinearWeight wo_full;       // Round 20 Bet 3 (FITQ2 TP=4): full [5632, 8192] for QP SMQA
@@ -170,11 +226,36 @@ struct SparseMqaLayerWeights {
     __nv_bfloat16* idx_k_norm_b = nullptr; // [128] LayerNorm bias
 };
 
+// Optional Plug-In BF16 K=5 MoE Adapter (36 trunk MoE layers, never applied to MTP)
+// Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+struct MoeAdapterWeights {
+    bool enabled   = false;
+    bool use_silu  = false;
+    int r_se_local = 0;
+    int r_lat      = 0;
+    LinearWeight se_w1_local;  // [r_se/tp, D] BF16 (row-sharded)
+    LinearWeight se_w2_local;  // [D, r_se/tp] BF16 (col-sharded; reduces with shared_out AR)
+    LinearWeight down_A;       // [r_lat, D] BF16 (replicated)
+    LinearWeight down_B;       // [L, r_lat] BF16 (replicated)
+    LinearWeight down_B_local; // [L/tp, r_lat] BF16 (zero-copy row slice into down_B)
+    LinearWeight up_A;         // [r_lat, L] BF16 (replicated)
+    LinearWeight up_B;         // [D, r_lat] BF16 (replicated)
+    LinearWeight up_B_local;   // [D/tp, r_lat] BF16 (zero-copy row slice into up_B)
+};
+
 // Per-layer Latent Shortcut MoE weights (28 main layers + 1 MTP layer)
 struct MoeLayerWeights {
+    bool is_mtp                        = false;   // true for MTP draft layer (keeps original top_k / routed_scale)
     __nv_bfloat16* shortcut_read_logit = nullptr; // [3] (main layers only; nullptr for MTP)
     __nv_bfloat16* shortcut_norm       = nullptr; // [3072]
     __nv_bfloat16* gate_weight         = nullptr; // [512, 3072] BF16 (compute in FP32)
+    void*          gate_p12_tiles      = nullptr; // Round 5: lossless 12-bit BF16 SoA for gate_weight
+    uint8_t*       gate_p12_meta       = nullptr;
+    uint8_t*       gate_p12r_ms        = nullptr; // Round 34 D1: lossless 12-bit row-contiguous BF16 for gate_weight shard
+    uint8_t*       gate_p12r_e4        = nullptr;
+    uint8_t*       gate_p12r_meta      = nullptr;
+    int            gate_p12r_row0      = 0;
+    int            gate_p12r_rows      = 0;
     float* router_biases               = nullptr; // [512] FP32
     LinearWeight routed_down_proj;                // [768, 3072]
     __nv_bfloat16* routed_norm         = nullptr; // [768]
@@ -182,8 +263,10 @@ struct MoeLayerWeights {
     MoeRoutedWeights experts;                     // 512 MXFP4 experts (768 <-> 4096)
     LinearWeight shared_w1;                       // [4096, 3072]
     LinearWeight shared_w2;                       // [3072, 4096]
+    LinearWeight shared_w2_peer;                  // Round 31 P1 (FITQ2 TP=2): complementary K-shard [5632, 3584] for owner shared W2
     LinearWeight shared_w1_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [7168, 5632] permanent Option-C INT8 shadow
     LinearWeight shared_w2_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [5632, 7168] permanent Option-C INT8 shadow
+    MoeAdapterWeights adapter;                    // Optional BF16 K=5 healing adapter (kept last for aggregate init)
 };
 
 // Per-layer Dense FFN weights (4 layers)
@@ -242,7 +325,9 @@ struct ModelWeights {
     RuntimeConfig rt;
     std::vector<BlockSpec> block_specs;
 
-    __nv_bfloat16* tok_embeddings       = nullptr; // [262144, 3072] BF16
+    __nv_bfloat16* tok_embeddings       = nullptr; // [262144, D] BF16 (nullptr when int8row is active)
+    uint8_t*       tok_embeddings_u8    = nullptr; // Optional FITQ2 int8row [262144, D] U8 (u - 128)
+    uint16_t*      tok_embeddings_scale = nullptr; // Optional FITQ2 int8row [262144] F16 per-row scale
     __nv_bfloat16* wide_readout_logit   = nullptr; // [3] BF16
     __nv_bfloat16* final_norm           = nullptr; // [3072] BF16
     LinearWeight lm_head;                          // [262144, 3072] BF16 or MXFP8 (exact target)
@@ -287,6 +372,8 @@ struct PrefixCheckpoint {
     __nv_bfloat16* last_hidden      = nullptr; // [3072] BF16 (6 KiB)
 };
 
+class PinnedUploadRing;
+
 // Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + Planar IndexPage Pool
 //   Physical pool layout:
 //     kv_base  : [9, page_capacity, 135168] uint8 (256 rows x 528 B per page)
@@ -307,6 +394,7 @@ struct KvPagePool {
     std::vector<uint32_t> refcount;
     std::vector<uint32_t> free_list;
     std::vector<std::vector<uint32_t>> slot_pages;
+    PinnedUploadRing* upload_ring = nullptr;
 
     void allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers = 9);
     void free_all();
@@ -324,6 +412,7 @@ struct KvPagePool {
     void dec_ref(uint32_t phys);
     void release_slot(int slot);
     void sync_slot_table(int slot, int from_page, cudaStream_t stream);
+    // Checks refcount/free-list/page-bound/duplicate-slot invariants; device table sync is checked by callers.
     bool verify_invariants() const;
 };
 
@@ -337,6 +426,12 @@ struct SequenceState {
     static constexpr int CONV_HIST = 3;                  // kernel_size - 1
     static constexpr int GDP_RING_SLOTS = 8;             // 8-slot conv ring (zero-copy rollback up to K=6!)
     static constexpr int GDP_SPEC_MAX   = 6;             // max speculative rows t=1..6 per step
+    static_assert(GDP_RING_SLOTS == MVP_GDP_RING_SLOTS && GDP_SPEC_MAX == MVP_GDP_SPEC_MAX,
+                  "GDP ring/replay constants must match fused multi-lane contract");
+    static_assert(DRAFT_MAX_K <= GDP_SPEC_MAX && GDP_RING_SLOTS >= DRAFT_MAX_K + 1,
+                  "K=6 production requires ring8/replay6");
+    static_assert(DRAFT_MAX_K == 6 && DRAFT_PROP_STRIDE == 6 && TRUNK_MAX_ROWS == 7 && DRAFT_WIN_STRIDE == 8,
+                  "draft/verify layout contract");
     static constexpr size_t CONV_LAYER_ELEMS = static_cast<size_t>(CONV_DIM) * CONV_HIST;
     static constexpr size_t SSM_LAYER_ELEMS  = 24ULL * 64ULL * 128ULL;
     static constexpr size_t SSM_REPLAY_LAYER_FLOATS = 24ULL + 24ULL * 3ULL * 128ULL + 24ULL * 3ULL * 64ULL;
@@ -357,11 +452,11 @@ struct SequenceState {
         return static_cast<size_t>(GDP_SPEC_MAX) * static_cast<size_t>(n_gdp_layers) * ssm_replay_layer_floats();
     }
 
-    __nv_bfloat16* gdp_conv_ring  = nullptr; // [5, n_gdp_layers, conv_dim, 3]
+    __nv_bfloat16* gdp_conv_ring  = nullptr; // [8, n_gdp_layers, conv_dim, 3] (ring8 exact fit for K<=6/T=7)
     float*         gdp_ssm_anchor = nullptr; // [n_gdp_layers, n_gdp_heads, 64, 128]
-    float*         gdp_ssm_replay = nullptr; // [2, 3, n_gdp_layers, ssm_replay_layer_floats]
-    int     gdp_committed_buf     = 0;       // Active committed conv ring index in 0..4
-    uint8_t gdp_pending_tau       = 0;       // 0..3 accepted spec rows pending deferred replay into anchor
+    float*         gdp_ssm_replay = nullptr; // [2, 6, n_gdp_layers, ssm_replay_layer_floats] (GDP_SPEC_MAX=6 => K<=6 production)
+    int     gdp_committed_buf     = 0;       // Active committed conv ring index in 0..7
+    uint8_t gdp_pending_tau       = 0;       // 0..6 accepted spec rows pending deferred replay into anchor (K<=6)
     uint8_t gdp_replay_read_bank  = 0;       // 0 or 1: bank holding pending replay records
 
     __nv_bfloat16* gdp_conv_state_ptr() const {
@@ -403,7 +498,7 @@ struct SequenceState {
 
 // Round 6 + Round 13: Bit-identical multi-rank GPU conditional stopping-time config for Fused MTP+Trunk+Verify Super-Graph!
 struct FusedSpecCondCfg {
-    float   sw_ema[5];      // session Rao-Blackwellized survival EMAs (0..4)
+    float   sw_ema[6];      // session Rao-Blackwellized survival EMAs (0..5; B1 graph still caps K<=5, stride is 6)
     int32_t k_min;          // minimum draft depth (1..5)
     int32_t k_max;          // maximum draft depth (1..5 on FITQ2 TP=2, 1..4 on TP=4)
     float   rho;            // opportunity cost (tok/ms)
@@ -419,26 +514,36 @@ struct FusedSpecCondCfg {
 // Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) zero-sync 4-rank CUDA 13 conditional super-graph config & device state!
 struct FusedMultiSpecCfg {
     int32_t B;                       // 2..8
-    int32_t r_cap;                   // max total trunk rows R (<= 4*B, <= 32)
+    int32_t r_cap;                   // max total trunk rows R (<= 32; env override, default 7*B for B<=3 else 5*B)
     int32_t is_master;               // 1 on rank 0, 0 on workers
     int32_t mtp_score_stride;
     int32_t kv_layer_stride_rows;
     float   rho;                     // aggregate opportunity cost (agg tok/ms)
     float   cost_k2_ms;              // marginal latency per lane K=1 -> K=2
     float   cost_k3_ms;              // marginal latency per lane K=2 -> K=3
-    float   cost_k4_ms;              // Round 13 R3 (FITQ2 TP=2): marginal latency per lane K=3 -> K=4 (within r_cap=4*B!)
-    float   q_k4_thresh;             // Round 13 R3 (FITQ2 TP=2): min q across d=0..2 to promote 1 hot lane to K=4
-    float   cliff_16_ms;             // Round 18 D4 (FITQ2 TP=4 B=5..8): fixed latency cliff when crossing R=16 -> 17+ (NM=2->3 + d=1 wave)
-    int32_t k_min[8];                // per-lane min depth (1..3)
-    int32_t k_max[8];                // per-lane max depth (1..4 on FITQ2 TP=2, 1..3 elsewhere)
+    float   cost_k4_ms;              // FITQ2 TP=2: marginal latency per lane K=3 -> K=4 (within r_cap)
+    float   q_k4_thresh;             // FITQ2 TP=2: min q across d=0..2 to promote 1 hot lane to K=4
+    float   cliff_16_ms;             // FITQ2 TP=4 B=5..8: fixed latency cliff when crossing R=16 -> 17+
+    int32_t k_min[8];                // per-lane GPU min depth (1..3)
+    int32_t k_max[8];                // per-lane GPU max depth (1..4 on FITQ2 TP=2, 1..3 elsewhere); unused for copy lanes
     int32_t mtp_base_pos[8];
-    float   sw_ema[8][4];            // [b][d] survival EMA
-    float   draft_temp[8][4];        // [b][d] proposal temperature
-    float   draft_minp[8][4];        // [b][d] proposal min_p
+    float   sw_ema[8][DRAFT_PROP_STRIDE];      // [b][d] survival EMA (d=0..5)
+    float   draft_temp[8][DRAFT_PROP_STRIDE];  // [b][d] proposal temperature
+    float   draft_minp[8][DRAFT_PROP_STRIDE];  // [b][d] proposal min_p
     float   target_temp[8];
     float   target_minp[8];
     uint64_t rng_key[8];
     uint64_t rng_step[8];
+    // Copy-aware fused-multi contract:
+    //   copy_total_k[b] > 0 => pure-copy lane: g=0, total K=copy_total_k[b], rows 1..K are Dirac copy (prop_mode=1, k_sparse=0).
+    //   copy_total_k[b] == 0 => GPU lane: g=total K chosen in graph, rows 1..K sparse GPU (prop_mode=2, k_sparse=K).
+    // Hybrid prefixes are routed through the legacy path for B>=2.
+    int32_t copy_total_k[8];         // planned pure-copy total K (0 for GPU lanes)
+    int32_t greedy[8];               // per-lane target greedy flag
+    int32_t m_gpu;                   // number of compact GPU MTP lanes
+    int32_t gpu_lanes[8];            // compact GPU row -> logical lane b
+    int32_t r_min;                   // minimum total trunk rows R for this batch
+    int32_t r_max_branch;            // max branch R = min(32, r_cap, r_min + 2*m_gpu + 1)
     uint8_t*        kv_cache[8];
     uint8_t*        idx_cache[8];
     const uint32_t* page_table[8];
@@ -448,9 +553,11 @@ struct FusedMultiSpecState {
     int32_t m1;
     int32_t m2;
     int32_t m3;
-    int32_t active_d1[8];  // logical lane indices continuing to d=1
-    int32_t active_d2[8];  // logical lane indices continuing to d=2
-    int32_t active_d3[8];  // logical lane indices continuing to d=3 (Round 13 R3: m3 in {0, 1})
+    int32_t active_d1[8];  // compact GPU lane -> logical lane b continuing to d=1
+    int32_t active_d2[8];  // compact GPU lane -> logical lane b continuing to d=2
+    int32_t active_d3[8];  // compact GPU lane -> logical lane b continuing to d=3 (m3 in {0, 1})
+    int32_t chosen_total_k[8]; // logical lane b -> final total K written by finalizer
+    int32_t chosen_gpu_k[8];   // logical lane b -> GPU prefix g (0 for pure copy)
     float   w1_est[8];     // per-lane d=0 estimated w1 (used at d=2 decision)
     float   w2_est[8];     // per-lane d=1 estimated w2 (used at d=2/d=3 decision)
 };

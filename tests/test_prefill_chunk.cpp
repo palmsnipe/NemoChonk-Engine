@@ -159,6 +159,12 @@ static void test_kv_tokens_stay_within_the_window() {
             pos += len;
         }
     }
+    // Fallback sub-chunks near the window boundary must also clamp to `window`.
+    for (int fb : {2048, 1024, 512, 256}) {
+        const int pos = window - 1 - fb;
+        const int need = nc::prefill_kv_tokens(pos, fb, window);
+        assert(need == window);
+    }
 }
 
 // Checks that hold for any prompt. `max_checkpoints` includes the one at the end of the prompt.
@@ -225,6 +231,77 @@ static void test_prefill_tail_split() {
     assert(prefill_tail_split(8193, 3000, 11193, 11193, 8193, batch) == 3000);
 }
 
+static void test_prefix_eviction_and_admission_helpers() {
+    // Cost-weighted eviction ignores protected and zero-reclaim entries under page pressure.
+    std::vector<nc::PrefixEvictCandidate> cands = {
+        {1000, 1, 10, false},  // lowest value/page, unprotected -> victim
+        {1000, 1, 10, true},   // protected -> never evicted
+        {500,  1,  0, false},  // zero reclaimable pages -> skipped under page pressure
+        {4000, 10, 4, false},  // newer and longer -> kept
+    };
+    assert(nc::total_reclaimable_unprotected_pages(cands) == 14);
+    assert(nc::choose_prefix_eviction_victim(cands, true) == 0);
+    // Metadata-slot replacement considers zero-reclaim unprotected entries too.
+    cands[0].is_protected = true;
+    assert(nc::choose_prefix_eviction_victim(cands, false) == 2);
+    // All protected -> -1.
+    for (auto& c : cands) c.is_protected = true;
+    assert(nc::choose_prefix_eviction_victim(cands, true) == -1);
+    assert(nc::choose_prefix_eviction_victim(cands, false) == -1);
+
+    assert(nc::choose_prefix_lru_metadata_victim(cands) == -1);
+    // A long previous workload should not crowd out the latest four direct
+    // answers (stable + exact snapshots). Keep the oldest pinned entry.
+    std::vector<nc::PrefixEvictCandidate> bank(16);
+    for (int i = 0; i < 16; ++i) bank[i] = {16541, static_cast<uint64_t>(i+1), 0, i == 0};
+    for (int i = 1; i <= 8; ++i) {
+        int victim = nc::choose_prefix_lru_metadata_victim(bank);
+        assert(victim == i);
+        bank[victim] = {4201, static_cast<uint64_t>(16+i), 0, false};
+    }
+    assert(nc::choose_prefix_eviction_victim(bank, true) == -1);
+    assert(nc::choose_prefix_lru_metadata_victim(bank) == 9);
+
+    // Head-of-line admission thrash guard.
+    assert(nc::decide_pending_admission(false, 2, 999, 999, 100, 0, 0) ==
+           nc::PendingAdmissionDecision::kAdmit);
+    assert(nc::decide_pending_admission(true, 1, 101, 16, 100, 50, 50) ==
+           nc::PendingAdmissionDecision::kRejectOversized);
+    assert(nc::decide_pending_admission(true, 1, 20, 16, 100, 16, 0) ==
+           nc::PendingAdmissionDecision::kAdmit);
+    assert(nc::decide_pending_admission(true, 1, 20, 16, 100, 4, 8) ==
+           nc::PendingAdmissionDecision::kWaitForCapacity);
+    assert(nc::decide_pending_admission(true, 1, 20, 16, 100, 4, 16) ==
+           nc::PendingAdmissionDecision::kEvictThenAdmit);
+    assert(nc::decide_pending_admission(true, 0, 80, 16, 100, 4, 8) ==
+           nc::PendingAdmissionDecision::kAdmit);
+
+    // Collective reclaimable page count accounts for shared pages across idle unprotected checkpoints.
+    {
+        // Pages 0..3 shared by 2 idle unprotected checkpoints (refcount=2); page 4 unique to entry 0;
+        // page 5 unique to entry 1; page 6 shared with an active/protected slot (refcount=2, only 1 unprotected).
+        std::vector<uint32_t> rc = {2, 2, 2, 2, 1, 1, 2};
+        std::vector<std::vector<uint32_t>> ep = {
+            {0, 1, 2, 3, 4},
+            {0, 1, 2, 3, 5, 6},
+            {6}, // protected
+        };
+        std::vector<bool> prot = {false, false, true};
+        int col = nc::count_collective_reclaimable_pages(
+            rc, ep.size(), prot,
+            [&](size_t i) -> const std::vector<uint32_t>& { return ep[i]; });
+        // Pages 0..5 are collectively reclaimable (6 pages); page 6 stays held by protected entry 2.
+        assert(col == 6);
+    }
+
+    // Partial page-allocation rollback only releases appended tail.
+    std::vector<uint32_t> pages = {10, 11, 12, 13};
+    std::vector<uint32_t> freed;
+    nc::rollback_page_tail(pages, 2, [&](uint32_t p) { freed.push_back(p); });
+    assert(pages.size() == 2 && pages[0] == 10 && pages[1] == 11);
+    assert(freed.size() == 2 && freed[0] == 13 && freed[1] == 12);
+}
+
 int main() {
     test_prefill_tail_split();
     constexpr size_t page = 256 * (528 + 132);
@@ -263,4 +340,5 @@ int main() {
     test_exact_hit();
     test_kv_tokens_stay_within_the_window();
     test_random_prompts();
+    test_prefix_eviction_and_admission_helpers();
 }

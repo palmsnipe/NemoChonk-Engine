@@ -6,11 +6,13 @@
 #   make -j8 TARGET=spark       # Build for DGX Spark (sm_121a) only
 #   make -j8 TARGET=pro6000     # Build for RTX PRO 6000 (sm_120a) only
 #   make test                   # Run host tests, then GPU numerical parity + microbench suite
-#   make test-host              # Build and run the C++ host tests only (no CUDA or GPU needed)
+#   make test-host              # Build/run C++ host tests + Python PCA-builder synth test (no CUDA/GPU; Python+numpy)
 
-NVCC      ?= nvcc
+CUDA_ROOT ?= $(shell if [ -d /usr/local/cuda ]; then echo /usr/local/cuda; elif [ -n "$$CUDA_HOME" ] && [ -d "$$CUDA_HOME" ]; then echo "$$CUDA_HOME"; else echo /usr/local/cuda; fi)
+NVCC      ?= $(shell if command -v nvcc >/dev/null 2>&1; then echo nvcc; elif [ -x "$(CUDA_ROOT)/bin/nvcc" ]; then echo "$(CUDA_ROOT)/bin/nvcc"; else echo nvcc; fi)
 CXX       ?= g++
 CC        ?= gcc
+PYTHON    ?= python3
 BUILD_DIR ?= build
 TARGET    ?= both
 
@@ -22,7 +24,9 @@ else
   GENCODE := -gencode arch=compute_120a,code=sm_120a -gencode arch=compute_121a,code=sm_121a
 endif
 
-CUDA_INC  := /usr/local/cuda/include
+CUDA_INC  := $(CUDA_ROOT)/include
+CUDA_LIB  := $(shell if [ -d "$(CUDA_ROOT)/lib64" ]; then echo "$(CUDA_ROOT)/lib64"; else echo "$(CUDA_ROOT)/lib"; fi)
+CUBLAS_LIBS := $(shell if [ -e "$(CUDA_LIB)/libcublas.so" ]; then echo "-lcublasLt -lcublas"; elif [ -e "$(CUDA_LIB)/libcublas.so.13" ]; then echo "-l:libcublasLt.so.13 -l:libcublas.so.13"; else echo "-lcublasLt -lcublas"; fi)
 COMMON_INC := -Iinclude -I$(CUDA_INC)
 DEPFLAGS  := -MMD -MP
 
@@ -39,7 +43,7 @@ CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread $(COMMO
 CFLAGS    := -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -pthread -fPIC $(COMMON_INC) $(DEPFLAGS)
 NVCCFLAGS := -O3 -std=c++17 $(GENCODE) --use_fast_math -Xptxas=-v $(COMMON_INC) $(RDMA_CFLAGS) $(DEPFLAGS) \
              -Xcompiler "-Wall -Wno-unused-parameter -pthread"
-LDFLAGS   := -lcublasLt -lcublas -lcuda -lpthread -ldl -lrt $(RDMA_LIBS)
+LDFLAGS   := -L$(CUDA_LIB) -Xlinker -rpath -Xlinker $(CUDA_LIB) $(CUBLAS_LIBS) -lcuda -lpthread -ldl -lrt $(RDMA_LIBS)
 
 KERNEL_SRCS := \
 	src/kernels/wide_residual.cu \
@@ -62,7 +66,8 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 
 ALL_BINS := $(BUILD_DIR)/attic-exec $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
@@ -109,6 +114,13 @@ $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 
 test-host: $(HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
+	@PY="$(PYTHON)"; [ -x .venv/bin/python3 ] && PY=".venv/bin/python3"; \
+	if "$$PY" -c "import numpy" 2>/dev/null; then \
+		echo "$(PY_TESTS)"; \
+		"$$PY" -m unittest -q $(PY_TESTS); \
+	else \
+		echo "SKIP $(PY_TESTS) (numpy not installed in $$PY)"; \
+	fi
 
 test: test-host $(BUILD_DIR)/test_kernels
 	./$(BUILD_DIR)/test_kernels

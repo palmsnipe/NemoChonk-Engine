@@ -118,6 +118,16 @@ class AnthropicMessagesTest(unittest.TestCase):
         prompt_text = self.tok.decode_ids(self.engine.requests[0]["prompt_ids"])
         self.assertIn("Be concise.", prompt_text)
 
+    @patch.object(FakeEngine, "health", return_value={"max_seq_len": 1048576, "direct_suffix_max": 3})
+    def test_flash_direct_suffix(self, _health):
+        st, _, _ = self.post(self.ids("Direct!</s>"), messages=[{"role": "user", "content": "hi"}],
+                             thinking={"type": "disabled"})
+        self.assertEqual(st, 200)
+        req = self.engine.requests[0]
+        self.assertEqual(req["prompt_ids"][-3:], [
+            self.tok.special_id("[THINK]"), *self.tok.encode_text("\n"), self.tok.special_id("[/THINK]")])
+        self.assertEqual(req["cache_before_suffix"], 3)
+
     def test_stray_call_marker_keeps_source(self):
         content = "import threading\nimport time"
         out = self.ids("[TOOL_CALLS]" + content + "</s>")
@@ -214,15 +224,54 @@ class AnthropicMessagesTest(unittest.TestCase):
         self.assertEqual((d2["stop_reason"], d2["stop_sequence"]), ("stop_sequence", "DONE"))
         self.assertEqual(d2["content"], [{"type": "text", "text": "alpha "}])
 
-    @patch.object(FakeEngine, "health", return_value={"max_seq_len": 1048576, "direct_suffix_max": 3})
-    def test_flash_direct_suffix(self, _health):
-        st, _, _ = self.post(self.ids("Direct!</s>"), messages=[{"role": "user", "content": "hi"}],
-                             thinking={"type": "disabled"})
+    def test_streaming_flushes_incomplete_utf8_before_control_tokens(self):
+        # Single leading byte of a multi-byte UTF-8 char (0xE2) followed immediately by [/THINK]
+        # must flush as U+FFFD inside thinking instead of swallowing [/THINK] into utf8_pending.
+        lead_tok = self.tok.encode_text("\u2014")[0]
+        if "\ufffd" not in self.tok.decode_ids([lead_tok], skip_special=True):
+            # Find any single non-special token that decodes to a lone replacement character
+            lead_tok = next(
+                tid for tid in range(self.tok.num_special, self.tok.num_special + 256)
+                if "\ufffd" in self.tok.decode_ids([tid], skip_special=True)
+            )
+        out_ids = [
+            *self.ids("[THINK]hi"),
+            lead_tok,
+            *self.ids("[/THINK]ok</s>"),
+        ]
+        st, _, raw = self.post(
+            out_ids,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+        )
         self.assertEqual(st, 200)
-        req = self.engine.requests[0]
-        self.assertEqual(req["prompt_ids"][-3:], [
-            self.tok.special_id("[THINK]"), *self.tok.encode_text("\n"), self.tok.special_id("[/THINK]")])
-        self.assertEqual(req["cache_before_suffix"], 3)
+        evs = parse_sse(raw)
+        thinking = "".join(d["delta"]["thinking"] for n, d in evs if n == "content_block_delta" and d["delta"]["type"] == "thinking_delta")
+        text = "".join(d["delta"]["text"] for n, d in evs if n == "content_block_delta" and d["delta"]["type"] == "text_delta")
+        self.assertIn("hi", thinking)
+        self.assertEqual(text, "ok")
+
+    def test_text_after_a_call_token_without_a_call_is_kept(self):
+        auto = {"type": "auto", "disable_parallel_tool_use": True}
+        for reply, body, want in (
+            ("one[TOOL_CALLS] two[TOOL_CALLS] three</s>", {}, ("one two three", "end_turn", None)),
+            ("one[TOOL_CALLS] two[TOOL_CALLS] three</s>", {"tool_choice": auto}, ("one two three", "end_turn", None)),
+            ("one[TOOL_CALLS] two", {}, ("one two", "max_tokens", None)),
+            ("one[TOOL_CALLS] two, three</s>", {"stop_sequences": [" three"]}, ("one two,", "stop_sequence", " three")),
+        ):
+            for stream in (False, True):
+                with self.subTest(reply=reply, stream=stream, **body):
+                    _, _, raw = self.post(self.ids(reply), messages=[{"role": "user", "content": "hi"}],
+                                          tools=[{"name": "calc", "input_schema": {"type": "object"}}],
+                                          stream=stream, **body)
+                    if stream:
+                        evs = parse_sse(raw)
+                        text = "".join(d["delta"]["text"] for n, d in evs if n == "content_block_delta")
+                        end = [d["delta"] for n, d in evs if n == "message_delta"][-1]
+                    else:
+                        end = json.loads(raw)
+                        text = "".join(b["text"] for b in end["content"])
+                    self.assertEqual((text, end["stop_reason"], end["stop_sequence"]), want)
 
     def test_thinking_disabled_and_budget_and_errors(self):
         st, _, raw = self.post(
@@ -246,6 +295,44 @@ class AnthropicMessagesTest(unittest.TestCase):
         st3, _, raw3 = self.post([], messages=[])
         self.assertEqual(st3, 400)
         self.assertEqual(json.loads(raw3)["type"], "error")
+
+
+class AnthropicKeyTest(unittest.TestCase):
+    """API_KEY set: Anthropic's clients send it as x-api-key. Needs no tekken.json: `messages: []` is refused with
+    400 once the key has passed."""
+
+    def request(self, method, headers=b""):
+        body = b'{"model": "m", "max_tokens": 1, "messages": []}'
+        request = b"%s /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%sContent-Length: %d\r\n\r\n" % (
+            method, headers, len(body))
+        reply = io.BytesIO()
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(request + body)
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(Mock(), Mock(), "test")
+        with patch.dict(os.environ, {"API_KEY": "right"}), patch.object(handler, "log_message"):
+            handler(sock, ("127.0.0.1", 1), None)
+        sock.makefile.return_value = io.BytesIO(reply.getvalue())
+        with HTTPResponse(sock) as resp:
+            resp.begin()
+            return resp
+
+    def test_x_api_key_is_accepted_beside_bearer(self):
+        for headers in (b"x-api-key: right\r\n", b"Authorization: Bearer right\r\n",
+                        b"x-api-key: right\r\nAuthorization: Bearer wrong\r\n",
+                        b"x-api-key: wrong\r\nAuthorization: Bearer right\r\n"):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(b"POST", headers).status, 400)
+
+    def test_without_the_key_it_is_401(self):
+        for headers in (b"", b"x-api-key: wrong\r\n", b"x-api-key: \xe9\r\n", b"Authorization: Bearer wrong\r\n",
+                        b"x-api-key: wrong\r\nAuthorization: Bearer wrong\r\n"):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(b"POST", headers).status, 401)
+
+    def test_browsers_may_send_x_api_key(self):
+        allowed = self.request(b"OPTIONS").getheader("Access-Control-Allow-Headers")
+        self.assertIn("x-api-key", allowed.split(", "))
 
 
 if __name__ == "__main__":

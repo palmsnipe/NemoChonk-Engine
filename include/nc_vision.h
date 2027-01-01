@@ -30,11 +30,16 @@ struct VisionConfig {
 
 struct VisionLayerWeights {
     __nv_bfloat16* attn_norm = nullptr; // [2048]
-    LinearWeight wqkv;                  // Stacked [6144, 2048] BF16 (Q, K, V)
-    LinearWeight wo;                    // [2048, 2048] BF16
+    LinearWeight wqkv;                  // Stacked [6144, 2048] BF16 (Q, K, V) when !fitq_split
+    LinearWeight wq;                    // Optional FITQ2 split [2048, 2048] (when wq/wk/wv have separate sign_in)
+    LinearWeight wk;                    // Optional FITQ2 split [2048, 2048]
+    LinearWeight wv;                    // Optional FITQ2 split [2048, 2048]
+    LinearWeight wo;                    // [2048, 2048] BF16 or FITQ2
     __nv_bfloat16* ffn_norm  = nullptr; // [2048]
-    LinearWeight w13;                   // Stacked [12288, 2048] BF16 (w1 gate, w3 up)
-    LinearWeight w2;                    // [2048, 6144] BF16
+    LinearWeight w13;                   // Stacked [12288, 2048] BF16 (w1 gate, w3 up) when !fitq_split
+    LinearWeight w1;                    // Optional FITQ2 split [6144, 2048]
+    LinearWeight w3;                    // Optional FITQ2 split [6144, 2048]
+    LinearWeight w2;                    // [2048, 6144] BF16 or FITQ2
 };
 
 struct VisionWeights {

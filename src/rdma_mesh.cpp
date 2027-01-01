@@ -1,5 +1,6 @@
 #include "nc_rdma.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -9,10 +10,13 @@
 #include <cstring>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -92,6 +96,7 @@ struct HostNumaSlab {
     CUmemGenericAllocationHandle handle = 0;
 };
 
+#ifdef NC_HAVE_IBVERBS
 bool alloc_host_numa_slab(size_t bytes, HostNumaSlab& out) {
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -146,6 +151,7 @@ bool alloc_host_numa_slab(size_t bytes, HostNumaSlab& out) {
     std::memset(out.ptr, 0, out.size);
     return true;
 }
+#endif
 
 void free_host_numa_slab(HostNumaSlab& s) {
     if (!s.ptr) return;
@@ -161,6 +167,10 @@ struct SlabLayout {
     size_t flag_base  = 0;
     size_t tx_done_off= 0;
     size_t rs_tx_base = 0;
+    size_t ring_buf_base  = 0;
+    size_t ring_flag_base = 0;
+    size_t ring_done_base = 0;
+    bool   ring_enabled   = false;
     size_t total      = 0;
 
     SlabLayout() {
@@ -170,6 +180,18 @@ struct SlabLayout {
         tx_done_off = (after_flags + 63ULL) & ~63ULL;
         rs_tx_base  = (tx_done_off + 128ULL + 4095ULL) & ~4095ULL;
         total = rs_tx_base + 2ULL * RDMA_MAX_RANKS * cap;
+    }
+
+    void enable_ring() {
+        if (ring_enabled) return;
+        ring_enabled = true;
+        ring_buf_base = (total + 4095ULL) & ~4095ULL;
+        size_t relay_bytes = static_cast<size_t>(RDMA_SLOTS) * 2ULL * cap;
+        ring_flag_base = (ring_buf_base + relay_bytes + 63ULL) & ~63ULL;
+        size_t flag_bytes = static_cast<size_t>(RDMA_SLOTS) * 2ULL * RDMA_MAX_RAILS * sizeof(RdmaFlag);
+        ring_done_base = (ring_flag_base + flag_bytes + 63ULL) & ~63ULL;
+        size_t done_bytes = static_cast<size_t>(RDMA_SLOTS) * 2ULL * sizeof(uint64_t);
+        total = (ring_done_base + done_bytes + 4095ULL) & ~4095ULL;
     }
 
     size_t data_off(int slot, int rank) const {
@@ -187,6 +209,22 @@ struct SlabLayout {
         size_t idx = 1 + static_cast<size_t>(sender_rank) * RDMA_MAX_RAILS + static_cast<size_t>(rail);
         return flag_base + (static_cast<size_t>(slot) * flags_per_slot + idx) * sizeof(RdmaFlag);
     }
+    size_t ring_buf_off(int slot, int side) const {
+        return ring_buf_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(side)) * cap;
+    }
+    size_t ring_flag_off(int slot, int side, int rail) const {
+        return ring_flag_base + ((static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(side)) *
+                                 RDMA_MAX_RAILS + static_cast<size_t>(rail)) * sizeof(RdmaFlag);
+    }
+    size_t ring_done_off(int slot, int dir) const {
+        return ring_done_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(dir)) * sizeof(uint64_t);
+    }
+};
+
+struct alignas(16) Flag16 {
+    uint64_t seq = 0;
+    uint32_t nbytes = 0;
+    uint32_t op = 0;
 };
 
 #ifdef NC_HAVE_IBVERBS
@@ -204,6 +242,23 @@ struct PeerWire {
     uint32_t num_rails = 0;
     uint64_t base_va   = 0;
     RailWire rails[RDMA_MAX_RAILS]{};
+};
+
+struct RingWireLink {
+    uint32_t qpn  = 0;
+    uint32_t rkey = 0;
+    uint32_t mtu  = 0;
+    uint32_t psn  = 0;
+    uint8_t  gid[16]{};
+};
+
+struct RingWire {
+    uint32_t ok       = 0;
+    uint32_t nrails   = 0;
+    uint32_t cw_peer  = 0;
+    uint32_t ccw_peer = 0;
+    uint64_t base_va  = 0;
+    RingWireLink link[2][2]{}; // [dir: CW=0/CCW=1][rail 0/1]
 };
 
 struct PrebuiltWr {
@@ -277,6 +332,30 @@ std::vector<std::string> parse_hca_list_env() {
 
 } // namespace
 
+struct alignas(4096) P2pRankFlags {
+    RdmaFlag post[RDMA_SLOTS];
+    RdmaFlag wait[RDMA_SLOTS][RDMA_MAX_RANKS][RDMA_MAX_RAILS];
+    uint64_t rs_tx_done[2];
+};
+
+struct P2pHostProbe {
+    uint64_t host_hash = 0;
+    int32_t  dev_id    = -1;
+    int32_t  want_p2p  = 0;
+    char     shm_name[64]{};
+};
+
+uint64_t local_host_hash() {
+    char buf[256]{};
+    gethostname(buf, sizeof(buf) - 1);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; buf[i] != '\0'; ++i) {
+        h ^= static_cast<uint8_t>(buf[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 struct RdmaMesh::Impl {
     bool active    = false;
     int  world     = 1;
@@ -290,11 +369,1156 @@ struct RdmaMesh::Impl {
     std::atomic<bool> stop{false};
     std::thread       proxy_thread;
 
+    // Single-host multi-GPU CUDA P2P IPC transport (RTX PRO 6000 / multi-GPU workstations)
+    bool         p2p_mode        = false;
+    bool         p2p_push        = false;
+    bool         p2p_direct      = false;
+    int          p2p_dev_id      = 0;
+    uint8_t*     p2p_vram[RDMA_MAX_RANKS]{};
+    size_t       p2p_vram_bytes  = 0;
+    cudaStream_t p2p_copy_stream = nullptr;
+    void*        p2p_shm_ptr     = nullptr;
+    size_t       p2p_shm_bytes   = 0;
+
+    void close_p2p() {
+        if (p2p_copy_stream) {
+            cudaStreamDestroy(p2p_copy_stream);
+            p2p_copy_stream = nullptr;
+        }
+        for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+            if (!p2p_vram[p]) continue;
+            if (p == rank) {
+                cudaFree(p2p_vram[p]);
+            } else {
+                cudaIpcCloseMemHandle(p2p_vram[p]);
+            }
+            p2p_vram[p] = nullptr;
+        }
+        if (p2p_shm_ptr) {
+            cudaHostUnregister(p2p_shm_ptr);
+            munmap(p2p_shm_ptr, p2p_shm_bytes);
+            p2p_shm_ptr = nullptr;
+            p2p_shm_bytes = 0;
+        }
+        p2p_mode = false;
+    }
+
+    bool init_local_p2p(int w, int r, const std::vector<int>& worker_fds, int master_fd) {
+        world = w;
+        rank  = r;
+        int dev_id = 0;
+        if (cudaGetDevice(&dev_id) != cudaSuccess) return false;
+        p2p_dev_id = dev_id;
+
+        bool want_p2p = (w == 2 || w == 4);
+        if (const char* e = std::getenv("NC_LOCAL_P2P")) {
+            want_p2p = want_p2p && (std::atoi(e) != 0);
+        } else if (const char* rt = std::getenv("NC_RDMA_TOPO")) {
+            if (std::strcmp(rt, "p2p") == 0) want_p2p = (w == 2 || w == 4);
+            else if (std::strcmp(rt, "ring") == 0 || std::strcmp(rt, "mesh") == 0) want_p2p = false;
+        } else {
+#ifdef NC_HAVE_IBVERBS
+            // When ibverbs is compiled in, only auto-select P2P if multiple GPUs exist locally.
+            int nd = 0;
+            if (cudaGetDeviceCount(&nd) != cudaSuccess || nd < w) want_p2p = false;
+#endif
+        }
+
+        P2pHostProbe my_probe{};
+        my_probe.host_hash = local_host_hash();
+        my_probe.dev_id    = dev_id;
+        my_probe.want_p2p  = want_p2p ? 1 : 0;
+        int shm_fd = -1;
+        std::string created_shm_name;
+        if (want_p2p && rank == 0) {
+            auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
+            std::snprintf(my_probe.shm_name, sizeof(my_probe.shm_name),
+                          "/nc_p2p_%d_%llx", static_cast<int>(getpid()),
+                          static_cast<unsigned long long>(ns & 0xFFFFFFFFULL));
+            created_shm_name = my_probe.shm_name;
+            shm_fd = shm_open(my_probe.shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
+            if (shm_fd >= 0) {
+                size_t sz = static_cast<size_t>(world) * sizeof(P2pRankFlags);
+                if (ftruncate(shm_fd, static_cast<off_t>(sz)) != 0) {
+                    close(shm_fd);
+                    shm_fd = -1;
+                    shm_unlink(my_probe.shm_name);
+                    my_probe.want_p2p = 0;
+                }
+            } else {
+                my_probe.want_p2p = 0;
+            }
+        }
+
+        std::vector<P2pHostProbe> all_probes;
+        if (!tcp_allgather(world, rank, worker_fds, master_fd, my_probe, all_probes)) {
+            if (shm_fd >= 0) close(shm_fd);
+            if (!created_shm_name.empty()) shm_unlink(created_shm_name.c_str());
+            return false;
+        }
+
+        bool eligible = true;
+        for (int p = 0; p < world; ++p) {
+            if (!all_probes[p].want_p2p || all_probes[p].host_hash != all_probes[0].host_hash) {
+                eligible = false;
+                break;
+            }
+            for (int q = p + 1; q < world; ++q) {
+                if (all_probes[p].dev_id == all_probes[q].dev_id) eligible = false;
+            }
+        }
+        if (eligible) {
+            for (int p = 0; p < world; ++p) {
+                if (p == rank) continue;
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, dev_id, all_probes[p].dev_id) != cudaSuccess || !can) {
+                    eligible = false;
+                    break;
+                }
+            }
+        }
+        if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, eligible)) {
+            if (shm_fd >= 0) close(shm_fd);
+            if (!created_shm_name.empty()) shm_unlink(created_shm_name.c_str());
+            return false;
+        }
+
+        // Open and map shared flag memory across all local ranks
+        bool map_ok = true;
+        size_t shm_sz = static_cast<size_t>(world) * sizeof(P2pRankFlags);
+        if (rank != 0) {
+            shm_fd = shm_open(all_probes[0].shm_name, O_RDWR, 0);
+            if (shm_fd < 0) map_ok = false;
+        }
+        if (map_ok) {
+            void* p = mmap(nullptr, shm_sz, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+            close(shm_fd);
+            shm_fd = -1;
+            if (p == MAP_FAILED) {
+                map_ok = false;
+            } else {
+                p2p_shm_ptr   = p;
+                p2p_shm_bytes = shm_sz;
+                if (rank == 0) std::memset(p2p_shm_ptr, 0, p2p_shm_bytes);
+                if (cudaHostRegister(p2p_shm_ptr, p2p_shm_bytes,
+                                     cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
+                    munmap(p2p_shm_ptr, p2p_shm_bytes);
+                    p2p_shm_ptr = nullptr;
+                    p2p_shm_bytes = 0;
+                    map_ok = false;
+                }
+            }
+        } else if (shm_fd >= 0) {
+            close(shm_fd);
+            shm_fd = -1;
+        }
+
+        bool shm_all_ok = tcp_unanimous_ok(world, rank, worker_fds, master_fd, map_ok);
+        if (rank == 0 && !created_shm_name.empty()) {
+            shm_unlink(created_shm_name.c_str());
+        }
+        if (!shm_all_ok) {
+            close_p2p();
+            return false;
+        }
+
+        // Enable CUDA P2P access and exchange GPU VRAM data slabs via CUDA IPC
+        bool ipc_ok = true;
+        for (int p = 0; p < world && ipc_ok; ++p) {
+            if (p == rank) continue;
+            cudaError_t ce = cudaDeviceEnablePeerAccess(all_probes[p].dev_id, 0);
+            if (ce != cudaSuccess && ce != cudaErrorPeerAccessAlreadyEnabled) {
+                ipc_ok = false;
+            } else if (ce == cudaErrorPeerAccessAlreadyEnabled) {
+                cudaGetLastError();
+            }
+        }
+        const size_t p2p_flags_off = (layout.total + 4095ULL) & ~4095ULL;
+        const size_t p2p_flags_sz  = (sizeof(P2pRankFlags) + 4095ULL) & ~4095ULL;
+        const size_t p2p_push_off  = p2p_flags_off + p2p_flags_sz;
+        const size_t p2p_push_sz   = static_cast<size_t>(RDMA_SLOTS) * static_cast<size_t>(RDMA_P2P_PUSH_CAP);
+        p2p_vram_bytes = p2p_push_off + p2p_push_sz;
+        cudaIpcMemHandle_t my_handle{};
+        if (ipc_ok) {
+            if (cudaMalloc(&p2p_vram[rank], p2p_vram_bytes) != cudaSuccess ||
+                cudaMemset(p2p_vram[rank], 0, p2p_vram_bytes) != cudaSuccess ||
+                cudaIpcGetMemHandle(&my_handle, p2p_vram[rank]) != cudaSuccess) {
+                ipc_ok = false;
+            }
+        }
+        if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, ipc_ok)) {
+            close_p2p();
+            return false;
+        }
+
+        std::vector<cudaIpcMemHandle_t> all_handles;
+        if (!tcp_allgather(world, rank, worker_fds, master_fd, my_handle, all_handles)) {
+            close_p2p();
+            return false;
+        }
+        for (int p = 0; p < world && ipc_ok; ++p) {
+            if (p == rank) continue;
+            void* remote_ptr = nullptr;
+            if (cudaIpcOpenMemHandle(&remote_ptr, all_handles[p], cudaIpcMemLazyEnablePeerAccess) != cudaSuccess) {
+                ipc_ok = false;
+            } else {
+                p2p_vram[p] = static_cast<uint8_t*>(remote_ptr);
+            }
+        }
+        if (ipc_ok) {
+            if (cudaStreamCreateWithFlags(&p2p_copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaMalloc(&dev.seq,    sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMalloc(&dev.ready,  sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMalloc(&dev.arrive, sizeof(unsigned int))       != cudaSuccess ||
+                cudaMalloc(&dev.depart, sizeof(unsigned int))       != cudaSuccess ||
+                cudaMemset(dev.seq,    0, sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemset(dev.ready,  0, sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemset(dev.arrive, 0, sizeof(unsigned int))       != cudaSuccess ||
+                cudaMemset(dev.depart, 0, sizeof(unsigned int))       != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess) {
+                ipc_ok = false;
+            }
+        }
+        if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, ipc_ok)) {
+            close_p2p();
+            return false;
+        }
+
+        // Direct GPU-to-GPU VRAM P2P signaling + posted P2P push for <=256 KiB ARs (world==2)
+        p2p_direct = true;
+        if (const char* e = std::getenv("NC_P2P_DIRECT")) {
+            p2p_direct = (std::atoi(e) != 0);
+        }
+        p2p_push = p2p_direct && (world == 2);
+        if (const char* e = std::getenv("NC_P2P_PUSH")) {
+            p2p_push = p2p_push && (std::atoi(e) != 0);
+        }
+
+        P2pRankFlags* my_flags = nullptr;
+        if (p2p_direct) {
+            my_flags = reinterpret_cast<P2pRankFlags*>(p2p_vram[rank] + p2p_flags_off);
+        } else {
+            void* shm_dev_ptr = nullptr;
+            if (cudaHostGetDevicePointer(&shm_dev_ptr, p2p_shm_ptr, 0) != cudaSuccess) {
+                close_p2p();
+                return false;
+            }
+            auto* flags_dev = reinterpret_cast<P2pRankFlags*>(shm_dev_ptr);
+            my_flags = &flags_dev[rank];
+        }
+
+        dev.rank            = rank;
+        dev.world           = world;
+        dev.num_rails       = 1;
+        dev.p2p_direct      = p2p_direct ? 1 : 0;
+        dev.cap             = static_cast<uint32_t>(layout.cap);
+        dev.dual_rail_bytes = 0x7FFFFFFFu; // single logical rail in P2P mode
+        const int other_rank = (world == 2) ? (1 - rank) : rank;
+        for (int s = 0; s < RDMA_SLOTS; ++s) {
+            dev.post[s] = &my_flags->post[s];
+            const size_t slot_push_off = p2p_push_off + static_cast<size_t>(s) * static_cast<size_t>(RDMA_P2P_PUSH_CAP);
+            dev.p2p_rx[s]      = p2p_push ? (p2p_vram[rank]       + slot_push_off) : nullptr;
+            dev.p2p_peer_rx[s] = p2p_push ? (p2p_vram[other_rank] + slot_push_off) : nullptr;
+            for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+                if (p < world) {
+                    dev.src[s][p] = p2p_vram[p] + layout.data_off(s, p);
+                    auto* peer_flags = reinterpret_cast<P2pRankFlags*>(p2p_vram[p] + p2p_flags_off);
+                    dev.peer_wait[s][p] = p2p_direct ? &peer_flags->wait[s][rank][0] : nullptr;
+                } else {
+                    dev.src[s][p] = p2p_vram[rank] + layout.data_off(s, p);
+                    dev.peer_wait[s][p] = nullptr;
+                }
+                for (int rl = 0; rl < RDMA_MAX_RAILS; ++rl) {
+                    dev.wait[s][p][rl] = &my_flags->wait[s][p][rl];
+                }
+            }
+        }
+        for (int b = 0; b < 2; ++b) {
+            dev.rs_tx_done[b] = &my_flags->rs_tx_done[b];
+            for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+                dev.rs_tx[b][p] = p2p_vram[rank] + layout.rs_tx_off(b, p);
+            }
+        }
+
+        num_rails = 1;
+        p2p_mode  = true;
+        if (std::getenv("NC_P2P_DEBUG")) {
+            std::fprintf(stderr, "[p2p-dbg] rank %d starting p2p (direct=%d, push=%d)\n",
+                         rank, p2p_direct ? 1 : 0, p2p_push ? 1 : 0);
+        }
+        stop.store(false, std::memory_order_release);
+        if (!p2p_direct) {
+            proxy_thread = std::thread([this]() { proxy_loop_p2p(); });
+        }
+        return tcp_unanimous_ok(world, rank, worker_fds, master_fd, true);
+    }
+
+    void proxy_loop_p2p() {
+        const bool dbg = (std::getenv("NC_P2P_DEBUG") != nullptr);
+        cudaSetDevice(p2p_dev_id);
+        int pin_cpu = 4 + rank;
+        if (const char* e = std::getenv("NC_RDMA_PROXY_CPU")) {
+            int base = std::atoi(e);
+            pin_cpu = (base >= 0) ? (base + rank) : -1;
+        }
+        if (pin_cpu >= 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(pin_cpu, &set);
+            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        }
+
+        auto* all_flags = reinterpret_cast<P2pRankFlags*>(p2p_shm_ptr);
+        auto* my_flags  = &all_flags[rank];
+        uint64_t next_seq = 1;
+        auto last_active = std::chrono::steady_clock::now();
+        uint32_t poll_ticks = 0;
+        uint32_t idle_polls = 0;
+
+        auto notify_peer = [&](int peer, int slot, uint64_t s) {
+            __atomic_store_n(&all_flags[peer].wait[slot][rank][0].seq, s, __ATOMIC_RELEASE);
+        };
+
+        while (!stop.load(std::memory_order_relaxed)) {
+            const int slot = static_cast<int>(next_seq % RDMA_SLOTS);
+            RdmaFlag* pf = &my_flags->post[slot];
+            uint64_t seen = __atomic_load_n(&pf->seq, __ATOMIC_ACQUIRE);
+            if (seen != next_seq) {
+                if ((++poll_ticks & 1023u) == 0u) {
+                    if (++idle_polls == 1u) {
+                        last_active = std::chrono::steady_clock::now();
+                    } else if (idle_polls >= 64u) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_active).count() > 500) {
+                            usleep(50);
+                        }
+                    }
+                }
+                continue;
+            }
+            idle_polls = 0u;
+
+            uint32_t raw_op = __atomic_load_n(&pf->op, __ATOMIC_RELAXED);
+            uint32_t op     = raw_op & RDMA_OP_MASK;
+            bool signal_tx  = (raw_op & RDMA_FLAG_SIGNAL_TX) != 0u;
+            if (dbg && next_seq <= 30) {
+                uint32_t nbytes = __atomic_load_n(&pf->nbytes, __ATOMIC_RELAXED);
+                std::fprintf(stderr, "[p2p-dbg] rank %d seq=%llu slot=%d op=%u nbytes=%u sig=%d\n",
+                             rank, static_cast<unsigned long long>(next_seq), slot, op, nbytes, signal_tx ? 1 : 0);
+            }
+
+            if (op == RDMA_OP_GATHER_ROOT) {
+                if (rank != 0) notify_peer(0, slot, next_seq);
+            } else if (op == RDMA_OP_GATHER_ACK) {
+                if (rank == 0) {
+                    for (int peer = 1; peer < world; ++peer) notify_peer(peer, slot, next_seq);
+                }
+            } else if (op == RDMA_OP_BCAST) {
+                if (rank == 0) {
+                    for (int peer = 1; peer < world; ++peer) notify_peer(peer, slot, next_seq);
+                }
+            } else if (op == RDMA_OP_BCAST_ACK) {
+                if (rank != 0) notify_peer(0, slot, next_seq);
+            } else if (op == RDMA_OP_RS) {
+                const int tx_bank = static_cast<int>(next_seq & 1ULL);
+                for (int off = 1; off < world; ++off) {
+                    int peer = (rank + off) % world;
+                    notify_peer(peer, slot, next_seq);
+                }
+                if (signal_tx) {
+                    __atomic_store_n(&my_flags->rs_tx_done[tx_bank], next_seq, __ATOMIC_RELEASE);
+                }
+            } else {
+                for (int off = 1; off < world; ++off) {
+                    int peer = (rank + off) % world;
+                    notify_peer(peer, slot, next_seq);
+                }
+            }
+            ++next_seq;
+        }
+    }
+
 #ifdef NC_HAVE_IBVERBS
     RailState rails[RDMA_MAX_RAILS]{};
     uint32_t  signaled_pending[RDMA_MAX_RAILS]{};
     uint64_t  rs_sig_seq[2]{0ULL, 0ULL};
     uint32_t  rs_sig_rem[2]{0u, 0u};
+
+
+    // ------------------------------------------------------------------------
+    // Ring transport (switchless 4-node ring): CPU-proxy relay, GPU ABI untouched.
+    // ------------------------------------------------------------------------
+    static constexpr int RING_CW  = 0; // toward the clockwise ring neighbour
+    static constexpr int RING_CCW = 1; // toward the counter-clockwise ring neighbour
+
+    struct RingLink {
+        std::string   dev_name;
+        ibv_context*  ctx = nullptr;
+        ibv_pd*       pd = nullptr;
+        ibv_mr*       mr = nullptr;
+        ibv_cq*       cq = nullptr;
+        ibv_qp*       qp = nullptr;
+        int           gid_index = -1;
+        ibv_mtu       mtu = IBV_MTU_4096;
+        uint8_t       gid[16]{};
+        uint32_t      qpn = 0;
+        uint32_t      rkey = 0;
+        uint32_t      psn = 0;
+        uint32_t      max_inline = 0;
+        uint64_t      base_va = 0;
+        uint64_t      peer_base = 0;
+        uint32_t      peer_rkey = 0;
+        uint32_t      peer_qpn = 0;
+        int           peer_rank = -1;
+        int           dir = 0;
+        int           rail = 0;
+        uint32_t      unsignaled = 0;
+    };
+    struct PendingCredit {
+        int      out_dir;
+        uint64_t seq;
+    };
+    bool ring_mode = false;
+    int  ring_rails = 0;
+    int  ring_cw_peer = -1;
+    int  ring_ccw_peer = -1;
+    int  ring_far_peer = -1;
+    RingLink rlinks[2][RDMA_MAX_RAILS]{};
+    uint64_t ring_fwd_seen[RDMA_SLOTS][RDMA_MAX_RANKS][RDMA_MAX_RAILS]{};
+    uint64_t ring_relay_seen[RDMA_SLOTS][2][RDMA_MAX_RAILS]{};
+    uint8_t  credit_mask[RDMA_SLOTS]{};
+    uint64_t credit_seq[RDMA_SLOTS]{};
+    std::vector<PendingCredit> pending_credits;
+
+    int ring_neighbor(int dir) const {
+        return (dir == RING_CW) ? ring_cw_peer : ring_ccw_peer;
+    }
+    int ring_relay_cable() const {
+        return (num_rails >= 2) ? 1 : 0;
+    }
+
+    void close_ring_links() {
+        for (int d = 0; d < 2; ++d) {
+            for (int r = 0; r < RDMA_MAX_RAILS; ++r) {
+                RingLink& L = rlinks[d][r];
+                if (L.qp) { ibv_destroy_qp(L.qp); L.qp = nullptr; }
+                if (L.cq) { ibv_destroy_cq(L.cq); L.cq = nullptr; }
+                if (L.mr) { ibv_dereg_mr(L.mr); L.mr = nullptr; }
+                if (L.pd) { ibv_dealloc_pd(L.pd); L.pd = nullptr; }
+                if (L.ctx) { ibv_close_device(L.ctx); L.ctx = nullptr; }
+            }
+        }
+        ring_mode = false;
+        ring_rails = 0;
+        ring_cw_peer = ring_ccw_peer = ring_far_peer = -1;
+        pending_credits.clear();
+    }
+
+    static bool ring_read_flag(const RdmaFlag* cf, uint64_t& seq, uint32_t& nbytes, uint32_t& raw_op) {
+        RdmaFlag* f = const_cast<RdmaFlag*>(cf);
+        seq = __atomic_load_n(&f->seq, __ATOMIC_ACQUIRE);
+        if (!seq) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        nbytes = __atomic_load_n(&f->nbytes, __ATOMIC_RELAXED);
+        raw_op = __atomic_load_n(&f->op, __ATOMIC_RELAXED);
+        uint64_t s2 = __atomic_load_n(&f->seq, __ATOMIC_ACQUIRE);
+        return s2 == seq;
+    }
+
+    void ring_poll_link(int dir, int rail) {
+        RingLink& L = rlinks[dir][rail];
+        if (!L.cq) return;
+        ibv_wc wc[64];
+        for (;;) {
+            int n = ibv_poll_cq(L.cq, 64, wc);
+            if (n <= 0) break;
+            for (int i = 0; i < n; ++i) {
+                if (wc[i].status != IBV_WC_SUCCESS) {
+                    std::fprintf(stderr, "[ring] Rank %d link %d/%d WC error: %s (%d)\n",
+                                 rank, dir, rail, ibv_wc_status_str(wc[i].status),
+                                 static_cast<int>(wc[i].status));
+                    std::abort();
+                }
+                const uint64_t id = wc[i].wr_id;
+                if (id & (1ULL << 63)) {
+                    const uint64_t sq = id & ~(1ULL << 63);
+                    const int bank = static_cast<int>(sq & 1ULL);
+                    if (rs_sig_seq[bank] == sq && rs_sig_rem[bank] > 0u) {
+                        if (--rs_sig_rem[bank] == 0u) {
+                            __atomic_store_n(dev.rs_tx_done[bank], sq, __ATOMIC_RELEASE);
+                        }
+                    }
+                } else if (id & (1ULL << 62)) {
+                    const uint64_t sq = id & ~(1ULL << 62);
+                    pending_credits.push_back(PendingCredit{dir, sq});
+                }
+            }
+        }
+    }
+
+    void ring_post_wr_retry(RingLink& L, ibv_send_wr* wrs) {
+        ibv_send_wr* cur = wrs;
+        uint32_t retries = 0;
+        for (;;) {
+            ibv_send_wr* bad = nullptr;
+            int rc = ibv_post_send(L.qp, cur, &bad);
+            if (rc == 0) return;
+            if (rc != ENOMEM) {
+                std::fprintf(stderr, "[ring] Rank %d link %d/%d ibv_post_send failed: %s\n",
+                             rank, L.dir, L.rail, std::strerror(rc));
+                std::abort();
+            }
+            if (stop.load(std::memory_order_acquire) || ++retries > 4000000u) {
+                std::fprintf(stderr, "[ring] Rank %d link %d/%d SQ stuck\n",
+                             rank, L.dir, L.rail);
+                std::abort();
+            }
+            ring_poll_link(L.dir, L.rail);
+            if (bad) cur = bad;
+            std::this_thread::yield();
+        }
+    }
+
+    void ring_post_write(RingLink& L, const uint8_t* data, uint32_t data_len,
+                         uint64_t remote_data_addr, const Flag16* flag,
+                         uint64_t remote_flag_addr, bool force_signal, uint64_t signal_tag) {
+        ibv_sge sge[2]{};
+        ibv_send_wr wr[2]{};
+        Flag16 flag_copy{};
+        int n = 0;
+        if (data_len > 0u && data != nullptr) {
+            sge[n].addr = reinterpret_cast<uint64_t>(data);
+            sge[n].length = data_len;
+            sge[n].lkey = L.mr->lkey;
+            wr[n].opcode = IBV_WR_RDMA_WRITE;
+            wr[n].sg_list = &sge[n];
+            wr[n].num_sge = 1;
+            wr[n].wr.rdma.remote_addr = remote_data_addr;
+            wr[n].wr.rdma.rkey = L.peer_rkey;
+            if (data_len <= L.max_inline && data_len <= 256u) wr[n].send_flags |= IBV_SEND_INLINE;
+            ++n;
+        }
+        if (flag != nullptr) {
+            flag_copy = *flag;
+            sge[n].addr = reinterpret_cast<uint64_t>(&flag_copy);
+            sge[n].length = sizeof(Flag16);
+            sge[n].lkey = 0;
+            wr[n].opcode = IBV_WR_RDMA_WRITE;
+            wr[n].sg_list = &sge[n];
+            wr[n].num_sge = 1;
+            wr[n].wr.rdma.remote_addr = remote_flag_addr;
+            wr[n].wr.rdma.rkey = L.peer_rkey;
+            wr[n].send_flags |= IBV_SEND_INLINE;
+            ++n;
+        }
+        if (n == 0) return;
+        for (int i = 0; i + 1 < n; ++i) wr[i].next = &wr[i + 1];
+        wr[n - 1].next = nullptr;
+        if (force_signal) {
+            wr[n - 1].send_flags |= IBV_SEND_SIGNALED;
+            wr[n - 1].wr_id = signal_tag;
+            L.unsignaled = 0;
+        } else {
+            L.unsignaled += static_cast<uint32_t>(n);
+            if (L.unsignaled >= 64u) {
+                wr[n - 1].send_flags |= IBV_SEND_SIGNALED;
+                wr[n - 1].wr_id = (1ULL << 61);
+                L.unsignaled = 0;
+            } else {
+                wr[n - 1].wr_id = 0;
+            }
+        }
+        ring_post_wr_retry(L, &wr[0]);
+    }
+
+    void ring_post_inline8(RingLink& L, uint64_t value, uint64_t remote_addr) {
+        uint64_t v = value;
+        ibv_sge sg{};
+        sg.addr = reinterpret_cast<uint64_t>(&v);
+        sg.length = sizeof(uint64_t);
+        sg.lkey = 0;
+        ibv_send_wr wr{};
+        wr.opcode = IBV_WR_RDMA_WRITE;
+        wr.sg_list = &sg;
+        wr.num_sge = 1;
+        wr.wr.rdma.remote_addr = remote_addr;
+        wr.wr.rdma.rkey = L.peer_rkey;
+        wr.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+        wr.wr_id = (1ULL << 61);
+        ring_post_wr_retry(L, &wr);
+    }
+
+    bool ring_flush_credits() {
+        if (pending_credits.empty()) return false;
+        std::vector<PendingCredit> work;
+        work.swap(pending_credits);
+        for (const PendingCredit& c : work) {
+            const int slot = static_cast<int>(c.seq % RDMA_SLOTS);
+            const int target_dir = 1 - c.out_dir; // local link toward source
+            RingLink& T = rlinks[target_dir][0];
+            if (!T.qp) continue;
+            const uint64_t remote = T.peer_base + layout.ring_done_off(slot, c.out_dir);
+            ring_post_inline8(T, c.seq, remote);
+        }
+        return true;
+    }
+
+    bool ring_credit_ready(int slot) const {
+        const uint8_t mask = credit_mask[slot];
+        if (!mask) return true;
+        const uint64_t need = credit_seq[slot];
+        const uint8_t* base = static_cast<const uint8_t*>(slab.ptr);
+        for (int d = 0; d < 2; ++d) {
+            if (mask & (1u << d)) {
+                const uint64_t* p = reinterpret_cast<const uint64_t*>(base + layout.ring_done_off(slot, d));
+                if (__atomic_load_n(p, __ATOMIC_ACQUIRE) < need) return false;
+            }
+        }
+        return true;
+    }
+
+    bool ring_relay_scan() {
+        bool did = false;
+        uint8_t* base = static_cast<uint8_t*>(slab.ptr);
+        const int cw = ring_neighbor(RING_CW);
+        const int ccw = ring_neighbor(RING_CCW);
+
+        // 1) Wait flags from neighbours: non-RS messages using their direct copy as relay data.
+        for (int slot = 0; slot < RDMA_SLOTS; ++slot) {
+            for (int src = 0; src < world; ++src) {
+                if (src == rank) continue;
+                int local_side = -1;
+                if (src == cw) local_side = RING_CW;
+                else if (src == ccw) local_side = RING_CCW;
+                else continue;
+                for (int rail = 0; rail < num_rails; ++rail) {
+                    RdmaFlag* f = dev.wait[slot][src][rail];
+                    uint64_t seq = 0; uint32_t nbytes = 0, raw_op = 0;
+                    if (!ring_read_flag(f, seq, nbytes, raw_op)) continue;
+                    uint64_t& seen = ring_fwd_seen[slot][src][rail];
+                    if (seq == seen) continue;
+                    const uint32_t op = raw_op & RDMA_OP_MASK;
+                    if (op == RDMA_OP_RS) { seen = seq; continue; }
+                    if ((op == RDMA_OP_GATHER_ROOT || op == RDMA_OP_BCAST_ACK) && rank == 0) {
+                        seen = seq; continue;
+                    }
+                    const bool force1 = (raw_op & RDMA_FLAG_FORCE_1RAIL) != 0u;
+                    const bool dual = (nbytes > 0u && !force1 && num_rails >= 2 &&
+                                       nbytes >= dev.dual_rail_bytes);
+                    const int out_dir = 1 - local_side;
+                    const uint32_t mid = (nbytes / 2u) & ~63u;
+                    const uint32_t hi = nbytes - mid;
+                    if (dual) {
+                        const int expected_rail = (local_side == RING_CCW) ? 0 : 1;
+                        if (rail != expected_rail) { seen = seq; continue; }
+                        const uint32_t off = (rail == 0) ? 0u : mid;
+                        const uint32_t len = (rail == 0) ? mid : hi;
+                        if (len == 0u) { seen = seq; continue; }
+                        RingLink& L = rlinks[out_dir][rail];
+                        Flag16 fl{seq, nbytes, raw_op};
+                        ring_post_write(L, dev.src[slot][src] + off, len,
+                                        L.peer_base + layout.data_off(slot, src) + off,
+                                        &fl, L.peer_base + layout.wait_off(slot, src, rail),
+                                        true, (1ULL << 62) | seq);
+                        did = true;
+                    } else {
+                        if (local_side != RING_CCW) { seen = seq; continue; }
+                        RingLink& L = rlinks[out_dir][ring_relay_cable()];
+                        Flag16 fl{seq, nbytes, raw_op};
+                        const uint8_t* ptr = (nbytes > 0u) ? dev.src[slot][src] : nullptr;
+                        ring_post_write(L, ptr, nbytes,
+                                        L.peer_base + layout.data_off(slot, src),
+                                        &fl, L.peer_base + layout.wait_off(slot, src, 0),
+                                        nbytes > 0u, (1ULL << 62) | seq);
+                        did = true;
+                    }
+                    seen = seq;
+                }
+            }
+        }
+
+        // 2) Relay-buffer flags (RS far shards staged by neighbours).
+        for (int slot = 0; slot < RDMA_SLOTS; ++slot) {
+            for (int local_side = 0; local_side < 2; ++local_side) {
+                for (int rail = 0; rail < num_rails; ++rail) {
+                    RdmaFlag* f = reinterpret_cast<RdmaFlag*>(base + layout.ring_flag_off(slot, local_side, rail));
+                    uint64_t seq = 0; uint32_t nbytes = 0, raw_op = 0;
+                    if (!ring_read_flag(f, seq, nbytes, raw_op)) continue;
+                    uint64_t& seen = ring_relay_seen[slot][local_side][rail];
+                    if (seq == seen) continue;
+                    const uint32_t op = raw_op & RDMA_OP_MASK;
+                    if (op != RDMA_OP_RS) { seen = seq; continue; }
+                    const bool force1 = (raw_op & RDMA_FLAG_FORCE_1RAIL) != 0u;
+                    const bool dual = (nbytes > 0u && !force1 && num_rails >= 2 &&
+                                       nbytes >= dev.dual_rail_bytes);
+                    const int out_dir = 1 - local_side;
+                    const int src_rank = ring_neighbor(local_side);
+                    const uint32_t mid = (nbytes / 2u) & ~63u;
+                    const uint32_t hi = nbytes - mid;
+                    int cable = ring_relay_cable(), rail_dest = 0;
+                    uint32_t off = 0, len = nbytes;
+                    if (dual) {
+                        const int expected_rail = (local_side == RING_CCW) ? 0 : 1;
+                        if (rail != expected_rail) { seen = seq; continue; }
+                        rail_dest = rail;
+                        cable = rail;
+                        off = (rail == 0) ? 0u : mid;
+                        len = (rail == 0) ? mid : hi;
+                    } else {
+                        if (local_side != RING_CCW) { seen = seq; continue; }
+                        cable = ring_relay_cable(); rail_dest = 0; off = 0; len = nbytes;
+                    }
+                    if (len == 0u) { seen = seq; continue; }
+                    RingLink& L = rlinks[out_dir][cable];
+                    const uint8_t* ptr = base + layout.ring_buf_off(slot, local_side) + off;
+                    Flag16 fl{seq, nbytes, raw_op};
+                    ring_post_write(L, ptr, len,
+                                    L.peer_base + layout.data_off(slot, src_rank) + off,
+                                    &fl, L.peer_base + layout.wait_off(slot, src_rank, rail_dest),
+                                    true, (1ULL << 62) | seq);
+                    seen = seq;
+                    did = true;
+                }
+            }
+        }
+        return did;
+    }
+
+    void ring_handle_doorbell(uint64_t seq, uint32_t nbytes, uint32_t raw_op) {
+        const int slot = static_cast<int>(seq % RDMA_SLOTS);
+        uint8_t* base = static_cast<uint8_t*>(slab.ptr);
+        const uint32_t op = raw_op & RDMA_OP_MASK;
+        const bool force1 = (raw_op & RDMA_FLAG_FORCE_1RAIL) != 0u;
+        const bool signal_tx = (raw_op & RDMA_FLAG_SIGNAL_TX) != 0u;
+        const bool dual = (nbytes > 0u && !force1 && num_rails >= 2 &&
+                           nbytes >= dev.dual_rail_bytes);
+        const int use_rails = dual ? 2 : 1;
+        const uint32_t mid = (nbytes / 2u) & ~63u;
+        const uint32_t hi = nbytes - mid;
+        const int cw = ring_neighbor(RING_CW);
+        const int ccw = ring_neighbor(RING_CCW);
+        const int far = ring_far_peer;
+        const int tx_bank = static_cast<int>(seq & 1ULL);
+        const uint32_t all_mask = (1u << world) - 1u;
+        uint32_t dest_mask = 0u;
+        switch (op) {
+            case RDMA_OP_ALLREDUCE:  dest_mask = all_mask & ~(1u << rank); break;
+            case RDMA_OP_RS:         dest_mask = all_mask & ~(1u << rank); break;
+            case RDMA_OP_BCAST:      if (rank == 0) dest_mask = all_mask & ~(1u << rank); break;
+            case RDMA_OP_GATHER_ROOT: if (rank != 0) dest_mask = 1u; break;
+            case RDMA_OP_GATHER_ACK: if (rank == 0) dest_mask = all_mask & ~(1u << rank); break;
+            case RDMA_OP_BCAST_ACK:  if (rank != 0) dest_mask = 1u; break;
+            default: break;
+        }
+        if (op == RDMA_OP_RS && signal_tx) {
+            rs_sig_seq[tx_bank] = seq;
+            rs_sig_rem[tx_bank] = static_cast<uint32_t>((world - 1) * use_rails);
+        }
+
+        auto post_to = [&](int dir, int cable, const uint8_t* lbuf, uint32_t len,
+                           size_t rdata_off, size_t rflag_off,
+                           const Flag16& fl, bool sig, uint64_t tag) {
+            RingLink& L = rlinks[dir][cable];
+            ring_post_write(L, len ? lbuf : nullptr, len, L.peer_base + rdata_off,
+                            &fl, L.peer_base + rflag_off, sig, tag);
+        };
+
+        auto send_direct_neighbor = [&](int dir, const uint8_t* sbuf,
+                                        bool sig, uint64_t tag) {
+            Flag16 fl{seq, nbytes, raw_op};
+            const size_t doff = layout.data_off(slot, rank);
+            if (dual) {
+                post_to(dir, 0, sbuf, mid, doff, layout.wait_off(slot, rank, 0), fl, sig, tag);
+                post_to(dir, 1, sbuf ? sbuf + mid : nullptr, hi, doff + mid,
+                        layout.wait_off(slot, rank, 1), fl, sig, tag);
+            } else {
+                post_to(dir, 0, sbuf, nbytes, doff, layout.wait_off(slot, rank, 0), fl, sig, tag);
+            }
+        };
+
+        uint8_t pend = 0u;
+
+        if (op == RDMA_OP_RS) {
+            const uint8_t* sbase = base + layout.rs_tx_off(tx_bank, 0);
+            const uint8_t* s_cw  = sbase + static_cast<size_t>(cw) * layout.cap;
+            const uint8_t* s_ccw = sbase + static_cast<size_t>(ccw) * layout.cap;
+            const uint8_t* s_far = sbase + static_cast<size_t>(far) * layout.cap;
+            const uint64_t tag = (1ULL << 63) | seq;
+            if (cw != rank)  send_direct_neighbor(RING_CW, s_cw, signal_tx, tag);
+            if (ccw != rank) send_direct_neighbor(RING_CCW, s_ccw, signal_tx, tag);
+            if (far != rank && (dest_mask & (1u << far))) {
+                Flag16 fl{seq, nbytes, raw_op};
+                if (dual) {
+                    // cw neighbour relay: local_side=CCW; ccw neighbour relay: local_side=CW
+                    post_to(RING_CW, 0, s_far, mid,
+                            layout.ring_buf_off(slot, RING_CCW),
+                            layout.ring_flag_off(slot, RING_CCW, 0), fl, signal_tx, tag);
+                    post_to(RING_CCW, 1, s_far + mid, hi,
+                            layout.ring_buf_off(slot, RING_CW) + mid,
+                            layout.ring_flag_off(slot, RING_CW, 1), fl, signal_tx, tag);
+                    pend = static_cast<uint8_t>((1u << RING_CW) | (1u << RING_CCW));
+                } else {
+                    post_to(RING_CW, 0, s_far, nbytes,
+                            layout.ring_buf_off(slot, RING_CCW),
+                            layout.ring_flag_off(slot, RING_CCW, 0), fl, signal_tx, tag);
+                    pend = static_cast<uint8_t>(1u << RING_CW);
+                }
+            }
+        } else if (op == RDMA_OP_GATHER_ROOT) {
+            if (rank != 0) {
+                const uint8_t* sbuf = dev.src[slot][rank];
+                if (0 == cw || 0 == ccw) {
+                    const int d = (0 == cw) ? RING_CW : RING_CCW;
+                    send_direct_neighbor(d, sbuf, false, 0);
+                } else if (0 == far) {
+                    Flag16 fl{seq, nbytes, raw_op};
+                    if (dual) {
+                        const size_t doff = layout.data_off(slot, rank);
+                        post_to(RING_CW, 0, sbuf, mid, doff,
+                                layout.wait_off(slot, rank, 0), fl, false, 0);
+                        post_to(RING_CCW, 1, sbuf + mid, hi, doff + mid,
+                                layout.wait_off(slot, rank, 1), fl, false, 0);
+                        pend = static_cast<uint8_t>((1u << RING_CW) | (1u << RING_CCW));
+                    } else {
+                        send_direct_neighbor(RING_CW, sbuf, false, 0);
+                        if (nbytes > 0u) pend = static_cast<uint8_t>(1u << RING_CW);
+                    }
+                }
+            }
+        } else if (op == RDMA_OP_BCAST_ACK) {
+            if (rank != 0) {
+                if (0 == cw || 0 == ccw) {
+                    const int d = (0 == cw) ? RING_CW : RING_CCW;
+                    send_direct_neighbor(d, nullptr, false, 0);
+                } else if (0 == far) {
+                    send_direct_neighbor(RING_CW, nullptr, false, 0);
+                }
+            }
+        } else if (op == RDMA_OP_BCAST || op == RDMA_OP_ALLREDUCE || op == RDMA_OP_GATHER_ACK) {
+            const uint8_t* sbuf = (nbytes > 0u) ? dev.src[slot][rank] : nullptr;
+            if (dest_mask & (1u << cw))  send_direct_neighbor(RING_CW, sbuf, false, 0);
+            if (dest_mask & (1u << ccw)) send_direct_neighbor(RING_CCW, sbuf, false, 0);
+            if (nbytes > 0u && (dest_mask & (1u << far))) {
+                pend = dual ? static_cast<uint8_t>((1u << RING_CW) | (1u << RING_CCW))
+                            : static_cast<uint8_t>(1u << RING_CW);
+            }
+        }
+
+        credit_mask[slot] = pend;
+        credit_seq[slot] = seq;
+    }
+
+    void proxy_loop_ring() {
+        int pin_cpu = 5;
+        if (const char* e = std::getenv("NC_RDMA_PROXY_CPU")) pin_cpu = std::atoi(e);
+        if (pin_cpu >= 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(pin_cpu, &set);
+            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        }
+        uint64_t next_seq = 1;
+        uint32_t poll_ticks = 0;
+        uint32_t idle_polls = 0;
+        auto last_active = std::chrono::steady_clock::now();
+        while (!stop.load(std::memory_order_relaxed)) {
+            bool did_work = false;
+            did_work |= ring_relay_scan();
+            for (int d = 0; d < 2; ++d) {
+                for (int r = 0; r < num_rails; ++r) {
+                    const uint32_t before = static_cast<uint32_t>(pending_credits.size());
+                    ring_poll_link(d, r);
+                    if (pending_credits.size() != before) did_work = true;
+                }
+            }
+            did_work |= ring_flush_credits();
+
+            const int slot = static_cast<int>(next_seq % RDMA_SLOTS);
+            RdmaFlag* pf = dev.post[slot];
+            const uint64_t seen = __atomic_load_n(&pf->seq, __ATOMIC_ACQUIRE);
+            if (seen == next_seq) {
+                if (ring_credit_ready(slot)) {
+                    const uint32_t nb = __atomic_load_n(&pf->nbytes, __ATOMIC_RELAXED);
+                    const uint32_t raw_op = __atomic_load_n(&pf->op, __ATOMIC_RELAXED);
+                    ring_handle_doorbell(next_seq, nb, raw_op);
+                    ++next_seq;
+                    did_work = true;
+                }
+            }
+
+            if (did_work) {
+                idle_polls = 0;
+                last_active = std::chrono::steady_clock::now();
+            } else {
+                if (++poll_ticks >= 1024u) {
+                    poll_ticks = 0;
+                    if (++idle_polls >= 64u) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_active).count() > 500) {
+                            usleep(50);
+                        }
+                    }
+                }
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                asm volatile("pause" ::: "memory");
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+    }
+
+    bool ring_init_transport(const std::vector<int>& worker_fds, int master_fd, int pref_gid) {
+        if (world != 4) {
+            std::fprintf(stderr, "[ring] Ring transport supports world=4 only (got %d)\n", world);
+            return false;
+        }
+        auto parse_devs = [](const char* env_name, std::vector<std::string>& out) -> bool {
+            const char* s = std::getenv(env_name);
+            if (!s || !*s) return false;
+            std::string str(s);
+            size_t pos = 0;
+            while (pos <= str.size()) {
+                size_t comma = str.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? str.substr(pos) : str.substr(pos, comma - pos);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+                if (!tok.empty()) out.push_back(tok);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            return !out.empty();
+        };
+        std::vector<std::string> dev_cw, dev_ccw;
+        if (!parse_devs("NC_RDMA_RING_DEV_CW", dev_cw) ||
+            !parse_devs("NC_RDMA_RING_DEV_CCW", dev_ccw)) {
+            std::fprintf(stderr, "[ring] Rank %d: NC_RDMA_RING_DEV_CW and NC_RDMA_RING_DEV_CCW are required\n", rank);
+            return false;
+        }
+        if (dev_cw.size() != dev_ccw.size() || dev_cw.size() > RDMA_MAX_RAILS) {
+            std::fprintf(stderr, "[ring] Rank %d: expected 1 or 2 CW and CCW HCAs (got %zu/%zu)\n",
+                         rank, dev_cw.size(), dev_ccw.size());
+            return false;
+        }
+        const int rails = static_cast<int>(dev_cw.size());
+        auto parse_peer = [&](const char* env_name, int fallback) -> int {
+            const char* s = std::getenv(env_name);
+            if (!s || !*s) return fallback;
+            char* end = nullptr;
+            long v = std::strtol(s, &end, 10);
+            if (!end || *end != '\0' || v < 0 || v >= world) return -2;
+            return static_cast<int>(v);
+        };
+        const int cw_peer = parse_peer("NC_RDMA_RING_PEER_CW", (rank + 1) % world);
+        const int ccw_peer = parse_peer("NC_RDMA_RING_PEER_CCW", (rank - 1 + world) % world);
+        if (cw_peer < 0 || ccw_peer < 0 || cw_peer == rank || ccw_peer == rank || cw_peer == ccw_peer) {
+            std::fprintf(stderr, "[ring] Rank %d: invalid ring peers CW=%d CCW=%d\n", rank, cw_peer, ccw_peer);
+            return false;
+        }
+        int far_peer = -1;
+        for (int p = 0; p < world; ++p) {
+            if (p != rank && p != cw_peer && p != ccw_peer) { far_peer = p; break; }
+        }
+        if (far_peer < 0) {
+            std::fprintf(stderr, "[ring] Rank %d: could not determine opposite ring peer\n", rank);
+            return false;
+        }
+        ring_cw_peer = cw_peer;
+        ring_ccw_peer = ccw_peer;
+        ring_far_peer = far_peer;
+
+        int num_devs = 0;
+        ibv_device** dev_list = ibv_get_device_list(&num_devs);
+        bool local_ok = (dev_list && num_devs > 0);
+        RingWire my{};
+        my.base_va = reinterpret_cast<uint64_t>(slab.ptr);
+        my.nrails = static_cast<uint32_t>(rails);
+        my.cw_peer = static_cast<uint32_t>(cw_peer);
+        my.ccw_peer = static_cast<uint32_t>(ccw_peer);
+        for (int dir = 0; dir < 2 && local_ok; ++dir) {
+            for (int rail = 0; rail < rails; ++rail) {
+                const std::string& name = (dir == RING_CW) ? dev_cw[rail] : dev_ccw[rail];
+                RingLink& L = rlinks[dir][rail];
+                L.dev_name = name;
+                L.dir = dir;
+                L.rail = rail;
+                L.peer_rank = ring_neighbor(dir);
+                ibv_device* target = nullptr;
+                for (int i = 0; i < num_devs; ++i) {
+                    if (name == ibv_get_device_name(dev_list[i])) { target = dev_list[i]; break; }
+                }
+                if (!target) {
+                    std::fprintf(stderr, "[ring] Rank %d: device %s not found\n", rank, name.c_str());
+                    local_ok = false; break;
+                }
+                L.ctx = ibv_open_device(target);
+                if (!L.ctx) { local_ok = false; break; }
+                ibv_port_attr pa{};
+                if (ibv_query_port(L.ctx, 1, &pa) != 0 || pa.state != IBV_PORT_ACTIVE) {
+                    std::fprintf(stderr, "[ring] Rank %d: %s port not active\n", rank, name.c_str());
+                    local_ok = false; break;
+                }
+                L.gid_index = find_rocev2_ipv4_gid(L.ctx, pref_gid, pa.gid_tbl_len, L.gid);
+                if (L.gid_index < 0) {
+                    std::fprintf(stderr, "[ring] Rank %d: no RoCEv2 IPv4 GID on %s\n", rank, name.c_str());
+                    local_ok = false; break;
+                }
+                L.mtu = pa.active_mtu;
+                L.pd = ibv_alloc_pd(L.ctx);
+                L.mr = L.pd ? ibv_reg_mr(L.pd, slab.ptr, slab.size,
+                                         IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                                         IBV_ACCESS_REMOTE_READ) : nullptr;
+                L.cq = L.ctx ? ibv_create_cq(L.ctx, 2048, nullptr, nullptr, 0) : nullptr;
+                if (!L.pd || !L.mr || !L.cq) { local_ok = false; break; }
+                L.psn = static_cast<uint32_t>((0x2468a1u + rank * 131 + dir * 17 + rail * 5) & 0xffffffu);
+                ibv_qp_init_attr qia{};
+                qia.send_cq = L.cq;
+                qia.recv_cq = L.cq;
+                qia.qp_type = IBV_QPT_RC;
+                qia.sq_sig_all = 0;
+                qia.cap.max_send_wr = 1024;
+                qia.cap.max_recv_wr = 16;
+                qia.cap.max_send_sge = 1;
+                qia.cap.max_recv_sge = 1;
+                qia.cap.max_inline_data = 256;
+                L.qp = ibv_create_qp(L.pd, &qia);
+                if (!L.qp) { local_ok = false; break; }
+                L.max_inline = qia.cap.max_inline_data;
+                ibv_qp_attr at{};
+                at.qp_state = IBV_QPS_INIT;
+                at.pkey_index = 0;
+                at.port_num = 1;
+                at.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                                     IBV_ACCESS_REMOTE_READ;
+                if (ibv_modify_qp(L.qp, &at, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT |
+                                             IBV_QP_ACCESS_FLAGS) != 0) {
+                    local_ok = false; break;
+                }
+                L.qpn = L.qp->qp_num;
+                L.rkey = L.mr->rkey;
+                L.base_va = my.base_va;
+                RingWireLink& wl = my.link[dir][rail];
+                wl.qpn = L.qpn;
+                wl.rkey = L.rkey;
+                wl.mtu = static_cast<uint32_t>(L.mtu);
+                wl.psn = L.psn;
+                std::memcpy(wl.gid, L.gid, 16);
+            }
+        }
+        if (dev_list) ibv_free_device_list(dev_list);
+        my.ok = local_ok ? 1u : 0u;
+
+        std::vector<RingWire> all_wires;
+        if (!tcp_allgather(world, rank, worker_fds, master_fd, my, all_wires)) {
+            close_ring_links();
+            return false;
+        }
+        bool all_ok = local_ok;
+        for (int p = 0; p < world; ++p) {
+            all_ok = all_ok && (all_wires[p].ok != 0u) &&
+                     (all_wires[p].nrails == static_cast<uint32_t>(rails));
+        }
+        if (!all_ok) {
+            if (rank == 0) {
+                std::fprintf(stderr, "[ring] Ring HCA open failed on >=1 rank (or mismatched rail counts)\n");
+            }
+            close_ring_links();
+            return false;
+        }
+
+        bool wires_ok = true;
+        for (int p = 0; p < world && wires_ok; ++p) {
+            const RingWire& w = all_wires[p];
+            if (w.cw_peer >= static_cast<uint32_t>(world) || w.ccw_peer >= static_cast<uint32_t>(world) ||
+                w.cw_peer == static_cast<uint32_t>(p) || w.ccw_peer == static_cast<uint32_t>(p) ||
+                w.cw_peer == w.ccw_peer) {
+                wires_ok = false;
+                break;
+            }
+            if (all_wires[w.cw_peer].ccw_peer != static_cast<uint32_t>(p) ||
+                all_wires[w.ccw_peer].cw_peer != static_cast<uint32_t>(p)) {
+                wires_ok = false;
+                break;
+            }
+        }
+        if (wires_ok) {
+            bool seen[RDMA_MAX_RANKS] = {};
+            int cur = 0;
+            for (int step = 0; step < world; ++step) {
+                if (cur < 0 || cur >= world || seen[cur]) { wires_ok = false; break; }
+                seen[cur] = true;
+                cur = static_cast<int>(all_wires[cur].cw_peer);
+            }
+            if (wires_ok && cur != 0) wires_ok = false;
+            for (int p = 0; wires_ok && p < world; ++p) if (!seen[p]) wires_ok = false;
+        }
+        if (!wires_ok) {
+            if (rank == 0) {
+                std::fprintf(stderr, "[ring] Ring topology mismatch across ranks (check NC_RDMA_RING_PEER_CW/CCW)\n");
+            }
+            close_ring_links();
+            return false;
+        }
+
+        bool connect_ok = true;
+        for (int dir = 0; dir < 2 && connect_ok; ++dir) {
+            const int peer = ring_neighbor(dir);
+            const int remote_side = 1 - dir;
+            for (int rail = 0; rail < rails && connect_ok; ++rail) {
+                RingLink& L = rlinks[dir][rail];
+                const RingWire& pw = all_wires[peer];
+                const RingWireLink& pr = pw.link[remote_side][rail];
+                L.peer_base = pw.base_va;
+                L.peer_rkey = pr.rkey;
+                L.peer_qpn = pr.qpn;
+                ibv_qp_attr rtr{};
+                rtr.qp_state = IBV_QPS_RTR;
+                rtr.path_mtu = std::min(L.mtu, static_cast<ibv_mtu>(pr.mtu));
+                rtr.dest_qp_num = pr.qpn;
+                rtr.rq_psn = pr.psn;
+                rtr.max_dest_rd_atomic = 1;
+                rtr.min_rnr_timer = 12;
+                rtr.ah_attr.is_global = 1;
+                rtr.ah_attr.port_num = 1;
+                rtr.ah_attr.grh.sgid_index = static_cast<uint8_t>(L.gid_index);
+                rtr.ah_attr.grh.hop_limit = 64;
+                std::memcpy(rtr.ah_attr.grh.dgid.raw, pr.gid, 16);
+                if (ibv_modify_qp(L.qp, &rtr,
+                                  IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
+                                  IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                                  IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
+                    std::fprintf(stderr, "[ring] Rank %d link %d/%d RTR failed: %s\n",
+                                 rank, dir, rail, std::strerror(errno));
+                    connect_ok = false; break;
+                }
+                ibv_qp_attr rts{};
+                rts.qp_state = IBV_QPS_RTS;
+                rts.timeout = 14;
+                rts.retry_cnt = 7;
+                rts.rnr_retry = 7;
+                rts.sq_psn = L.psn;
+                rts.max_rd_atomic = 1;
+                if (ibv_modify_qp(L.qp, &rts,
+                                  IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                                  IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+                                  IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+                    std::fprintf(stderr, "[ring] Rank %d link %d/%d RTS failed: %s\n",
+                                 rank, dir, rail, std::strerror(errno));
+                    connect_ok = false; break;
+                }
+            }
+        }
+        if (!connect_ok) {
+            close_ring_links();
+            return false;
+        }
+        ring_mode = true;
+        ring_rails = rails;
+        num_rails = rails;
+        return true;
+    }
 
     void init_wr_templates() {
         for (int r = 0; r < num_rails; ++r) {
@@ -627,8 +1851,10 @@ void RdmaMesh::shutdown() {
         impl_->proxy_thread.join();
     }
 #ifdef NC_HAVE_IBVERBS
-    impl_->close_rails();
+    if (impl_->ring_mode) impl_->close_ring_links();
+    else impl_->close_rails();
 #endif
+    if (impl_->p2p_mode) impl_->close_p2p();
     if (impl_->dev.seq)    { cudaFree(impl_->dev.seq);    impl_->dev.seq = nullptr; }
     if (impl_->dev.ready)  { cudaFree(impl_->dev.ready);  impl_->dev.ready = nullptr; }
     if (impl_->dev.arrive) { cudaFree(impl_->dev.arrive); impl_->dev.arrive = nullptr; }
@@ -638,7 +1864,19 @@ void RdmaMesh::shutdown() {
 }
 
 bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int master_fd) {
-    // State 0: Unanimous capability & env vote across ALL ranks (prevents rank-local early-return deadlocks!)
+    // State 0a: Try single-host multi-GPU CUDA P2P IPC transport first when eligible
+    int common_rails = 0;
+    (void)common_rails;
+    bool using_p2p = false;
+    if (world == 2 || world == 4) {
+        if (impl_->init_local_p2p(world, rank, worker_fds, master_fd)) {
+            using_p2p    = true;
+            common_rails = 1;
+        }
+    }
+
+    if (!using_p2p) {
+    // State 0b: Unanimous capability & env vote across ALL ranks for ConnectX-7 RDMA
     bool local_want = (world == 2 || world == 4);
 #ifndef NC_HAVE_IBVERBS
     local_want = false;
@@ -657,6 +1895,17 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
 #else
     impl_->world = world;
     impl_->rank  = rank;
+    bool ring_requested = false;
+    if (const char* rt = std::getenv("NC_RDMA_TOPO")) {
+        if (std::strcmp(rt, "ring") == 0) ring_requested = true;
+    }
+    if (const char* rr = std::getenv("NC_RDMA_RING")) {
+        if (std::atoi(rr) != 0) ring_requested = true;
+    }
+    if (ring_requested) {
+        impl_->ring_mode = true;
+        impl_->layout.enable_ring();
+    }
 
     // State 1: Allocate HOST_NUMA unified slab & vote unanimously
     bool slab_ok = alloc_host_numa_slab(impl_->layout.total, impl_->slab);
@@ -666,11 +1915,21 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         return false;
     }
 
+    int pref_gid = 3;
+    if (const char* ge = std::getenv("NC_RDMA_GID_INDEX")) pref_gid = std::atoi(ge);
+    else if (const char* gec = std::getenv("NCCL_IB_GID_INDEX")) pref_gid = std::atoi(gec);
+    bool connect_ok = true;
+    if (ring_requested) {
+        if (!impl_->ring_init_transport(worker_fds, master_fd, pref_gid)) {
+            impl_->close_ring_links();
+            free_host_numa_slab(impl_->slab);
+            return false;
+        }
+        common_rails = impl_->ring_rails;
+    } else {
     // State 2: Discover up to 2 active ConnectX-7 RoCE v2 HCAs & create QPs
     int num_devs = 0;
     ibv_device** dev_list = ibv_get_device_list(&num_devs);
-    int pref_gid = 3;
-    if (const char* ge = std::getenv("NCCL_IB_GID_INDEX")) pref_gid = std::atoi(ge);
     std::vector<std::string> wanted = parse_hca_list_env();
 
     std::vector<ibv_device*> devs;
@@ -833,7 +2092,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         return false;
     }
 
-    int common_rails = RDMA_MAX_RAILS;
+    common_rails = RDMA_MAX_RAILS;
     for (int p = 0; p < world; ++p) {
         if (!all_wires[static_cast<size_t>(p)].ok) {
             impl_->close_rails();
@@ -850,7 +2109,6 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     impl_->num_rails = common_rails;
 
     // State 4: Transition every peer QP to RTR -> RTS & allocate GPU barrier/seq words, then vote unanimously
-    bool connect_ok = true;
     for (int r = 0; r < common_rails && connect_ok; ++r) {
         RailState& rs = impl_->rails[r];
         for (int p = 0; p < world; ++p) {
@@ -900,6 +2158,8 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
     }
 
+    } // end else (mesh transport setup)
+
     if (connect_ok) {
         if (cudaMalloc(&impl_->dev.seq,    sizeof(unsigned long long)) != cudaSuccess ||
             cudaMalloc(&impl_->dev.ready,  sizeof(unsigned long long)) != cudaSuccess ||
@@ -945,15 +2205,20 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
             impl_->dev.rs_tx[b][p] = base + impl_->layout.rs_tx_off(b, p);
         }
     }
-    impl_->init_wr_templates();
+    if (!ring_requested) impl_->init_wr_templates();
 
     // State 5: Start CPU RDMA proxy thread & barrier before running self-tests
     impl_->stop.store(false, std::memory_order_release);
-    impl_->proxy_thread = std::thread([this]() { impl_->proxy_loop(); });
+    impl_->proxy_thread = std::thread([this]() {
+        if (impl_->ring_mode) impl_->proxy_loop_ring();
+        else impl_->proxy_loop();
+    });
     if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, true)) {
         shutdown();
         return false;
     }
+#endif // NC_HAVE_IBVERBS
+    } // end if (!using_p2p)
 
     // State 6: Exhaustive Self-Tests across ALL paths:
     //   (a) Single-rail BF16 AllReduce (11 KiB = 5632 elems, Flash decode shape)
@@ -1556,20 +2821,49 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     cudaStreamDestroy(st);
 
     impl_->active = true;
-    std::printf("[rdma] Rank %d/%d Direct ConnectX-7 Full-Mesh RDMA ACTIVE (%d rail%s: %s%s%s, GID=%d, td=%d, dual>=%uKiB, slab=%.1f MiB HOST_NUMA) | "
-                "11 KiB AR = %.1f us, 44 KiB AR = %.1f us, 128 KiB AR = %.1f us, 46 MiB RS+AG = %.1f GB/s (128r=%.1f GB/s) algbw (all verified)\n",
-                rank, world, common_rails, common_rails > 1 ? "s" : "",
-                impl_->rails[0].dev_name.c_str(),
-                common_rails > 1 ? "+" : "",
-                common_rails > 1 ? impl_->rails[1].dev_name.c_str() : "",
-                impl_->rails[0].gid_index,
-                impl_->rails[0].parent_pd != nullptr ? 1 : 0,
-                impl_->dev.dual_rail_bytes / 1024u,
-                static_cast<double>(impl_->slab.size) / (1024.0 * 1024.0),
-                us_11k, us_44k, us_128k, rsag_gbps, rsag_row128_gbps);
+    if (impl_->p2p_mode) {
+        std::printf("[p2p] Rank %d/%d Local GPU-P2P IPC Transport ACTIVE (dev=%d, mode=%s, slab=%.1f MiB VRAM) | "
+                    "11 KiB AR = %.1f us, 44 KiB AR = %.1f us, 128 KiB AR = %.1f us, 46 MiB RS+AG = %.1f GB/s (128r=%.1f GB/s) algbw (all verified)\n",
+                    rank, world, impl_->p2p_dev_id,
+                    impl_->p2p_direct ? (impl_->p2p_push ? "direct-vram-push" : "direct-vram-pull") : "proxy-pull",
+                    static_cast<double>(impl_->p2p_vram_bytes) / (1024.0 * 1024.0),
+                    us_11k, us_44k, us_128k, rsag_gbps, rsag_row128_gbps);
+    }
+#ifdef NC_HAVE_IBVERBS
+    else if (impl_->ring_mode) {
+        auto ring_devs = [&](int dir) {
+            std::string s;
+            for (int r = 0; r < impl_->ring_rails; ++r) {
+                if (!s.empty()) s += "+";
+                s += impl_->rlinks[dir][r].dev_name;
+            }
+            return s;
+        };
+        std::printf("[rdma] Rank %d/%d Direct ConnectX-7 RING RDMA ACTIVE (%d rail%s: CW->%d [%s], CCW->%d [%s], GID=%d, dual>=%uKiB, slab=%.1f MiB HOST_NUMA) | "
+                    "11 KiB AR = %.1f us, 44 KiB AR = %.1f us, 128 KiB AR = %.1f us, 46 MiB RS+AG = %.1f GB/s (128r=%.1f GB/s) algbw (all verified)\n",
+                    rank, world, impl_->ring_rails, impl_->ring_rails > 1 ? "s" : "",
+                    impl_->ring_cw_peer, ring_devs(Impl::RING_CW).c_str(),
+                    impl_->ring_ccw_peer, ring_devs(Impl::RING_CCW).c_str(),
+                    impl_->rlinks[0][0].gid_index,
+                    impl_->dev.dual_rail_bytes / 1024u,
+                    static_cast<double>(impl_->slab.size) / (1024.0 * 1024.0),
+                    us_11k, us_44k, us_128k, rsag_gbps, rsag_row128_gbps);
+    } else {
+        std::printf("[rdma] Rank %d/%d Direct ConnectX-7 Full-Mesh RDMA ACTIVE (%d rail%s: %s%s%s, GID=%d, td=%d, dual>=%uKiB, slab=%.1f MiB HOST_NUMA) | "
+                    "11 KiB AR = %.1f us, 44 KiB AR = %.1f us, 128 KiB AR = %.1f us, 46 MiB RS+AG = %.1f GB/s (128r=%.1f GB/s) algbw (all verified)\n",
+                    rank, world, common_rails, common_rails > 1 ? "s" : "",
+                    impl_->rails[0].dev_name.c_str(),
+                    common_rails > 1 ? "+" : "",
+                    common_rails > 1 ? impl_->rails[1].dev_name.c_str() : "",
+                    impl_->rails[0].gid_index,
+                    impl_->rails[0].parent_pd != nullptr ? 1 : 0,
+                    impl_->dev.dual_rail_bytes / 1024u,
+                    static_cast<double>(impl_->slab.size) / (1024.0 * 1024.0),
+                    us_11k, us_44k, us_128k, rsag_gbps, rsag_row128_gbps);
+    }
+#endif
     std::fflush(stdout);
     return true;
-#endif
 }
 
 } // namespace nc

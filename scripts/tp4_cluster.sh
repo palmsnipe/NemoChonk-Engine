@@ -117,8 +117,13 @@ tp4_check_memory() {
 
 # --- ConnectX-7 RoCE v2 fabric discovery ------------------------------------------------------------------------------
 node_inventory() {
-  local n dev hca cidr want idx f u
-  echo "default $(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
+  local n dev hca cidr want idx f u def_if mgmt_ip pci_dev pci_parent
+  def_if="$(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
+  echo "default ${def_if:-none}"
+  if [[ -n "${def_if}" && "${def_if}" != "none" ]]; then
+    mgmt_ip="$(ip -o -4 addr show dev "${def_if}" 2>/dev/null | awk '{ split($4, x, "/"); print x[1]; exit }')"
+    [[ -n "${mgmt_ip}" ]] && echo "mgmtip ${mgmt_ip}"
+  fi
   if [[ -n "${1:-}" ]]; then
     ip -o -4 route get "$1" >/dev/null 2>&1 && echo "master ok" || echo "master none"
     f="$(ip -o -4 addr show | awk -v a="$1" '{split($4, x, "/"); if (x[1] == a) {print $2; exit}}')"
@@ -154,40 +159,23 @@ node_inventory() {
       done
       echo "${dev} ${hca} ${cidr} ${idx}"
     done
+    pci_dev="$(readlink -f "/sys/class/net/${dev}/device" 2>/dev/null || true)"
+    if [[ -n "${pci_dev}" && "${pci_dev}" != "/" ]]; then
+      pci_parent="$(basename "$(dirname "${pci_dev}")")"
+      [[ -n "${pci_parent}" && "${pci_parent}" != "." ]] && echo "pci ${hca} ${pci_parent}"
+    fi
   done
 }
 
-pair_links() {
-  python3 -c '
-import ipaddress, sys
-nodes, default = {}, {}
-for line in sys.stdin:
-    f = line.split()
-    if len(f) == 3 and f[1] == "default":
-        default[int(f[0])] = f[2]
-    elif len(f) == 5:
-        nodes.setdefault(int(f[0]), []).append((f[1], f[2], ipaddress.ip_interface(f[3]), f[4]))
-ranks = [int(x) for x in sys.argv[1:]]
-linked = lambda e, others: any(e[2].network == o[2].network for o in others)
-for r in ranks:
-    used = set()
-    for s in ranks:
-        if s == r:
-            continue
-        mine = [e for e in nodes.get(r, []) if linked(e, nodes.get(s, []))]
-        if not mine:
-            if r < s:
-                print("missing", r, s)
-            continue
-        used.update(id(e) for e in mine)
-        if r == 0:
-            print("peer", s, min(o[2].ip for o in nodes[s] if linked(o, mine)))
-    hcas, gids = [], set()
-    for e in nodes.get(r, []):
-        if id(e) in used and e[1] not in hcas:
-            hcas.append(e[1]); gids.add(e[3])
-    print("rank", r, default.get(r) or "-", ",".join(hcas) or "-", gids.pop() if len(gids) == 1 else "-")
-' "$@"
+inventory_mgmt_ip() {
+  local key val
+  while read -r key val _; do
+    if [[ "${key}" == "mgmtip" && -n "${val:-}" ]]; then
+      printf '%s' "${val}"
+      return 0
+    fi
+  done <<< "$1"
+  return 1
 }
 
 pick_master_addr() {
@@ -215,22 +203,40 @@ for e in r0:
 }
 
 declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=()
+declare -a RING_CW=() RING_CCW=() RING_DEV_CW=() RING_DEV_CCW=()
+RING_RAILS=0
+TOPO=""
 
 tp4_detect_links() {
-  local i r kind a b c d pairs missing="" peer picked
-  local -a inv=()
+  local i r kind a b c d e pairs missing="" peer picked py="${PY_BIN:-python3}" want="${NC_RDMA_TOPO:-auto}"
+  local -a inv=() raw=()
+  if [[ "${NC_RDMA_RING:-0}" == "1" && "${want}" == "auto" ]]; then
+    want="ring"
+  fi
+
+  # Probe all ranks before resolving the default MASTER_ADDR (ring may not share
+  # one CX7 subnet across all ranks, so a management-address fallback is needed).
+  raw[0]="$(node_inventory)"
+  for i in $(worker_ids); do
+    raw[i]="$(wfn_n "${i}" node_inventory -- node_inventory)" \
+      || die "Could not inspect ConnectX-7 links on rank ${i} ($(whost "${i}"))."
+  done
 
   if ! ip -o -4 addr show | awk '{ split($4, x, "/"); print x[1] }' | grep -qxF "${MASTER_ADDR}"; then
     if [[ "${MASTER_ADDR_DEFAULT:-0}" == "1" ]]; then
       picked="$({
-        node_inventory | sed 's/^/0 /'
-        for i in $(worker_ids); do wfn_n "${i}" node_inventory -- node_inventory | sed "s/^/${i} /"; done
+        for r in $(seq 0 $(( TP - 1 ))); do sed "s/^/${r} /" <<< "${raw[r]}"; done
       } | pick_master_addr $(worker_ids))"
-      [[ -n "${picked}" ]] || die "Default MASTER_ADDR=${MASTER_ADDR} is not local and no shared CX7 subnet with $(active_workers ', ') was found."
-      warn "Default MASTER_ADDR=${MASTER_ADDR} is not local on $(hostname); using shared CX7 address ${picked}."
+      if [[ -z "${picked}" ]]; then
+        picked="$(inventory_mgmt_ip "${raw[0]}" || true)"
+        [[ -n "${picked}" ]] || die "Default MASTER_ADDR=${MASTER_ADDR} is not local and no management address was found on $(hostname)."
+        warn "Default MASTER_ADDR=${MASTER_ADDR} is not local on $(hostname); using management address ${picked}."
+      else
+        warn "Default MASTER_ADDR=${MASTER_ADDR} is not local on $(hostname); using shared CX7 address ${picked}."
+      fi
       MASTER_ADDR="${picked}"
     else
-      die "MASTER_ADDR=${MASTER_ADDR} is not an address of $(hostname). Set MASTER_ADDR to this Spark's CX7 IP."
+      die "MASTER_ADDR=${MASTER_ADDR} is not an address of $(hostname). Set MASTER_ADDR to this Spark's management or CX7 IP."
     fi
   fi
 
@@ -242,11 +248,26 @@ tp4_detect_links() {
       || die "Rank ${i} ($(whost "${i}")) has no route to MASTER_ADDR=${MASTER_ADDR}."
   done
 
-  pairs="$(for r in $(seq 0 $(( TP - 1 ))); do sed "s/^/${r} /" <<< "${inv[r]}"; done | pair_links $(seq 0 $(( TP - 1 ))))" \
-    || die "Could not pair ConnectX-7 subnets across ranks 0..$((TP - 1))."
+  pairs="$(for r in $(seq 0 $(( TP - 1 ))); do sed "s/^/${r} /" <<< "${inv[r]}"; done \
+    | "${py}" "${ROOT}/scripts/tp4_fabric.py" --ranks $(seq 0 $(( TP - 1 ))) --want "${want}")" \
+    || die "Could not analyze ConnectX-7 fabric across ranks 0..$((TP - 1))."
 
-  while read -r kind a b c d; do
+  TOPO=""; RING_RAILS=0; missing=""
+  RING_CW=(); RING_CCW=(); RING_DEV_CW=(); RING_DEV_CCW=()
+  while read -r kind a b c d e; do
     case "${kind}" in
+      topo)
+        TOPO="${a:-}"
+        ;;
+      rails)
+        RING_RAILS="${a:-0}"
+        ;;
+      ring)
+        RING_CW[a]="${b:-}"
+        RING_CCW[a]="${c:-}"
+        RING_DEV_CW[a]="${d:-}"
+        RING_DEV_CCW[a]="${e:-}"
+        ;;
       rank)
         NODE_DEV[a]="${SOCKET_IFNAME:-${b}}"
         NODE_HCAS[a]="${c}"
@@ -262,30 +283,56 @@ tp4_detect_links() {
     esac
   done <<< "${pairs}"
 
-  [[ -z "${missing}" ]] || die "Missing shared ConnectX-7 RoCE subnet between rank pairs:${missing}"
+  case "${TOPO}" in
+    mesh)
+      [[ -z "${missing}" ]] || die "Missing shared ConnectX-7 RoCE subnet between rank pairs:${missing}"
 
-  local dev speed
-  for r in $(seq 0 $(( TP - 1 ))); do
-    read -r _ dev speed < <(grep '^bootdev ' <<< "${inv[r]}" || echo "bootdev - none")
-    [[ "${dev}" != "-" ]] || die "Rank ${r} has no interface toward MASTER_ADDR=${MASTER_ADDR}."
-    [[ "${speed}" != "wireless" ]] || die "Rank ${r} reaches MASTER_ADDR=${MASTER_ADDR} over Wi-Fi (${dev}); use CX7."
-    [[ "${speed}" =~ ^[0-9]+$ ]] && (( speed >= 1000 )) \
-      || die "Rank ${r} route to MASTER_ADDR=${MASTER_ADDR} is ${dev} at ${speed} Mb/s."
-    NODE_DEV[r]="${SOCKET_IFNAME:-${dev}}"
-  done
+      local dev speed
+      for r in $(seq 0 $(( TP - 1 ))); do
+        read -r _ dev speed < <(grep '^bootdev ' <<< "${inv[r]}" || echo "bootdev - none")
+        [[ "${dev}" != "-" ]] || die "Rank ${r} has no interface toward MASTER_ADDR=${MASTER_ADDR}."
+        [[ "${speed}" != "wireless" ]] || die "Rank ${r} reaches MASTER_ADDR=${MASTER_ADDR} over Wi-Fi (${dev}); use CX7."
+        [[ "${speed}" =~ ^[0-9]+$ ]] && (( speed >= 1000 )) \
+          || die "Rank ${r} route to MASTER_ADDR=${MASTER_ADDR} is ${dev} at ${speed} Mb/s."
+        NODE_DEV[r]="${SOCKET_IFNAME:-${dev}}"
+      done
 
-  for i in $(worker_ids); do
-    peer="${LINK_WORKER_ADDR[i]:-}"
-    [[ -n "${peer}" ]] || peer="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
-    LINK_HEAD_ADDR[i]="$(ip -o -4 route get "${peer}" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n 1)"
-    [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || die "No route from $(hostname) to ${peer} (rank ${i})."
-  done
+      for i in $(worker_ids); do
+        peer="${LINK_WORKER_ADDR[i]:-}"
+        [[ -n "${peer}" ]] || peer="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
+        LINK_HEAD_ADDR[i]="$(ip -o -4 route get "${peer}" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n 1)"
+        [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || die "No route from $(hostname) to ${peer} (rank ${i})."
+      done
 
-  for r in $(seq 0 $(( TP - 1 ))); do
-    [[ -n "${NODE_DEV[r]:-}" && "${NODE_DEV[r]}" != "-" ]] || die "Rank ${r} has no bootstrap interface."
-    [[ -n "${NODE_HCAS[r]:-}" && "${NODE_HCAS[r]}" != "-" ]] || die "Rank ${r} has no RoCE HCA on the shared CX7 subnet."
-    log "Fabric rank ${r}: HCAs=${NODE_HCAS[r]} GID=${NODE_GID[r]:-auto} bootstrap=${NODE_DEV[r]}"
-  done
+      for r in $(seq 0 $(( TP - 1 ))); do
+        [[ -n "${NODE_DEV[r]:-}" && "${NODE_DEV[r]}" != "-" ]] || die "Rank ${r} has no bootstrap interface."
+        [[ -n "${NODE_HCAS[r]:-}" && "${NODE_HCAS[r]}" != "-" ]] || die "Rank ${r} has no RoCE HCA on the shared CX7 subnet."
+        log "Fabric topology: switched full mesh (rank ${r}: HCAs=${NODE_HCAS[r]} GID=${NODE_GID[r]:-auto} bootstrap=${NODE_DEV[r]})"
+      done
+      ;;
+    ring)
+      [[ "${TP}" == "4" ]] || die "Switchless ring RDMA requires TP=4 (got TP=${TP})."
+      [[ "${RING_RAILS:-0}" =~ ^[12]$ ]] || die "Ring topology requires 1 or 2 RoCE links per adjacent rank pair (got ${RING_RAILS:-0})."
+      local head_mgmt w_mgmt
+      head_mgmt="$(inventory_mgmt_ip "${inv[0]}" || true)"
+      [[ -n "${head_mgmt}" ]] || head_mgmt="${MASTER_ADDR}"
+      for i in $(worker_ids); do
+        w_mgmt="$(inventory_mgmt_ip "${inv[i]}" || true)"
+        [[ -n "${w_mgmt}" ]] || w_mgmt="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
+        [[ -n "${w_mgmt}" ]] || die "Could not determine management address of rank ${i} ($(whost "${i}")) for ring NFS."
+        LINK_HEAD_ADDR[i]="${head_mgmt}"
+        LINK_WORKER_ADDR[i]="${w_mgmt}"
+      done
+      for r in $(seq 0 $(( TP - 1 ))); do
+        [[ -n "${RING_CW[r]:-}" && -n "${RING_CCW[r]:-}" && -n "${RING_DEV_CW[r]:-}" && -n "${RING_DEV_CCW[r]:-}" ]] \
+          || die "Incomplete ring topology plan for rank ${r}."
+        log "Fabric topology: switchless 4-node ring (rank ${r}: CW->${RING_CW[r]} [${RING_DEV_CW[r]}], CCW->${RING_CCW[r]} [${RING_DEV_CCW[r]}], rails=${RING_RAILS})"
+      done
+      ;;
+    *)
+      die "Unsupported ConnectX-7 fabric: need a switched full mesh or a switchless 4-node ring (TP=4)${missing:+; missing direct links:${missing}}."
+      ;;
+  esac
 }
 
 # --- Userspace NFS-Ganesha export on spark5 (no host sudo) ------------------------------------------------------------
@@ -306,12 +353,17 @@ tp4_ensure_nfs_export() {
   local bind_ip="${NFS_SERVER:-${LINK_HEAD_ADDR[1]:-${MASTER_ADDR}}}"
   local -a client_ips=()
   local i ip
-  for i in $(worker_ids); do
-    ip="${LINK_WORKER_ADDR[i]:-}"
-    [[ -n "${ip}" ]] || ip="$(ssh -G "$(wtarget "${i}")" 2>/dev/null | awk '/^hostname / {print $2}')"
-    [[ -n "${ip}" ]] || die "Could not resolve ConnectX-7 IP for rank ${i} ($(whost "${i}"))."
-    client_ips+=("${ip}")
-  done
+  if [[ -n "${NFS_CLIENT_IPS:-}" ]]; then
+    read -r -a client_ips <<< "${NFS_CLIENT_IPS//,/ }"
+  else
+    for i in $(worker_ids); do
+      ip="${LINK_WORKER_ADDR[i]:-}"
+      [[ -n "${ip}" ]] || ip="$(ssh -G "$(wtarget "${i}")" 2>/dev/null | awk '/^hostname / {print $2}')"
+      [[ -n "${ip}" ]] || die "Could not resolve ConnectX-7 IP for rank ${i} ($(whost "${i}"))."
+      client_ips+=("${ip}")
+    done
+  fi
+  (( ${#client_ips[@]} > 0 )) || die "No NFS client IPs resolved; set NFS_CLIENT_IPS."
 
   if [[ "${DRY_RUN}" == "1" ]]; then
     log "DRY_RUN: would start NFS-Ganesha sidecar ${NFS_DOCKER_CONTAINER} (${NFS_DOCKER_IMAGE}) on ${bind_ip}:${NFS_PORT}"
@@ -577,13 +629,71 @@ tp4_sync_engine_bin() {
       && wssh_n "${i}" chmod +x "${WORKER_BIN_DIR[i]}/nemochonk_engine" \
       || die "Failed to sync nemochonk_engine to $(whost "${i}")."
   done
+
+  # Optional opt-in K=5 adapter auto-download & sync (runs ONLY when K5_ADAPTER=1 or NC_ADAPTER_PATH points into /opt/nemochonk/bin/)
+  # Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+  if [[ "${K5_ADAPTER:-0}" == "1" || "${NC_ADAPTER_PATH:-}" == /opt/nemochonk/bin/* ]]; then
+    local ad_name ad_local ad_stage ad_sha remote_ad_sha
+    ad_name="$(basename "${NC_ADAPTER_PATH:-/opt/nemochonk/bin/adapter.safetensors}")"
+    ad_stage="$(dirname "${ENGINE_BIN}")/${ad_name}"
+    ad_local="${K5_ADAPTER_FILE:-${ROOT}/k5_adapter/${ad_name}}"
+    if [[ ! -f "${ad_local}" && ! -f "${ad_stage}" ]]; then
+      [[ -n "${K5_ADAPTER_URL:-}" ]] || die "Opt-in K=5 adapter missing (${ad_local}) and K5_ADAPTER_URL is empty."
+      mkdir -p "$(dirname "${ad_local}")"
+      log "Auto-downloading opt-in K=5 adapter from ${K5_ADAPTER_URL} -> ${ad_local}..."
+      local ad_tmp="${ad_local}.tmp.$$"
+      rm -f "${ad_tmp}"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 --retry-delay 2 -o "${ad_tmp}" "${K5_ADAPTER_URL}" \
+          || { rm -f "${ad_tmp}"; die "Failed to download K=5 adapter from ${K5_ADAPTER_URL}"; }
+      elif command -v wget >/dev/null 2>&1; then
+        wget -O "${ad_tmp}" "${K5_ADAPTER_URL}" \
+          || { rm -f "${ad_tmp}"; die "Failed to download K=5 adapter from ${K5_ADAPTER_URL}"; }
+      else
+        die "Neither curl nor wget found to auto-download K=5 adapter (${K5_ADAPTER_URL})."
+      fi
+      ad_sha="$(sha256sum "${ad_tmp}" | awk '{print $1}')"
+      if [[ -n "${K5_ADAPTER_SHA256:-}" && "${ad_name}" == "adapter.safetensors" && "${ad_sha}" != "${K5_ADAPTER_SHA256}" ]]; then
+        rm -f "${ad_tmp}"
+        die "Downloaded K=5 adapter SHA-256 mismatch: got ${ad_sha}, expected ${K5_ADAPTER_SHA256}"
+      fi
+      mv -f "${ad_tmp}" "${ad_local}"
+      chmod 644 "${ad_local}"
+      log "Downloaded and verified K=5 adapter (${ad_sha:0:12})"
+    fi
+    if [[ -f "${ad_local}" ]]; then
+      ad_sha="$(sha256sum "${ad_local}" | awk '{print $1}')"
+      if [[ ! -f "${ad_stage}" || "$(sha256sum "${ad_stage}" 2>/dev/null | awk '{print $1}')" != "${ad_sha}" ]]; then
+        cp -f "${ad_local}" "${ad_stage}" && chmod 644 "${ad_stage}"
+      fi
+    elif [[ -f "${ad_stage}" ]]; then
+      ad_sha="$(sha256sum "${ad_stage}" | awk '{print $1}')"
+    else
+      die "Opt-in K=5 adapter requested (K5_ADAPTER=${K5_ADAPTER:-0}, NC_ADAPTER_PATH=${NC_ADAPTER_PATH:-}) but file not found: ${ad_local}"
+    fi
+    log "Opt-in K=5 adapter enabled (k_trunk=${NC_TRUNK_TOP_K:-5}, ${ad_name} ${ad_sha:0:12})"
+    for i in $(worker_ids); do
+      remote_ad_sha="$(wssh_n "${i}" sha256sum "${WORKER_BIN_DIR[i]}/${ad_name}" 2>/dev/null | awk '{print $1}' || true)"
+      if [[ "${remote_ad_sha}" == "${ad_sha}" ]]; then
+        log "Rank ${i} ($(whost "${i}")): ${ad_name} already synced (${ad_sha:0:12})"
+        continue
+      fi
+      log "Syncing ${ad_name} (${ad_sha:0:12}) to rank ${i} ($(whost "${i}"))..."
+      # shellcheck disable=SC2086
+      scp -q ${SSH_OPTS} "${ad_stage}" "$(wtarget "${i}"):${WORKER_BIN_DIR[i]}/${ad_name}.tmp" \
+        && wssh_n "${i}" mv -f "${WORKER_BIN_DIR[i]}/${ad_name}.tmp" "${WORKER_BIN_DIR[i]}/${ad_name}" \
+        && wssh_n "${i}" chmod 644 "${WORKER_BIN_DIR[i]}/${ad_name}" \
+        || die "Failed to sync ${ad_name} to $(whost "${i}")."
+    done
+  fi
 }
 
 # --- Per-rank container environment and mounts ------------------------------------------------------------------------
 NC_FORWARD_ENV_VARS=(
-  NC_SHARD_PAIR_SINGLE NC_SHARD_TAIL
+  NC_SHARD_PAIR_SINGLE NC_SHARD_TAIL NC_TP2_DISPATCH_LOG
   NC_SHARD_ATTN NC_SHARD_PACK NC_SHARD_SPEC NC_SHARD_MIRROR NC_SHARD_MIRROR_SP NC_SHARD_COMPACT
-  NC_FITQ2_MOE_M64 NC_FITQ2_MOE_M64_L2MODE NC_FITQ2_MOE_M64_W1_LDSM NC_FITQ2_MOE_M64_W2_LDSM NC_FITQ2_WIDE_VEC4 NC_FITQ2_AR_V2 NC_FITQ2_OVERLAP_RED_SH NC_FITQ2_DECODE_M32 NC_FITQ2_SEQ_PREFILL NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_TP2_VISION_RANK1 NC_FITQ2_WIDE_LAZY NC_FITQ2_WIDE_A8_MIXER NC_FITQ2_WIDE_A8_TILE NC_FITQ2_FUSE_AR_A8 NC_FITQ2_FUSE_MOE_F32 NC_FLASH_SPLIT_COND_TRUNK NC_FITQ2_PIPE_SUB3 NC_PF_CTAS NC_PF_KB NC_PF_TAB NC_GPU_TS NC_TP_SPIN NC_RDMA_CMD NC_PREFILL_BALANCED NC_P7A_STRIPE_V2 NC_RDMA_HOP_TS NC_FITQ2_OPTC_256X128 NC_FITQ2_256X128_TAIL NC_FITQ2_OPTC_MIN_T NC_FITQ2_MCHUNK_FIX NC_P7A_STAGE23_V2 NC_P7A_HOIST_WQ_EXP NC_P7A_SPLIT_S2 NC_FITQ2_A8_GDP_AG NC_FITQ2_OWNER_FFN NC_FITQ2_OWNER_FFN_SHADOW NC_FITQ2_QP_SMQA NC_FITQ2_QP_SMQA_MIN_T NC_FITQ2_QP_SMQA_WEIGHTS NC_SMQA_H32_FP8 NC_SMQA_H32_A2 NC_GDP_PREP_V2_OPT NC_MTP_CACHE_ROW_PAR NC_RDMA_MOE_UNPACK_FLAT NC_RDMA_MOE_UNPACK_FLAT_MIN_T NC_FITQ2_GDP_OWNER_WO NC_FITQ2_GDP_OWNER_WO_WEIGHTS NC_FITQ2_S3_TRAIN_MACROS NC_FITQ2_S3_HOIST_SC NC_FITQ2_MOE_W1_MAGIC NC_FITQ2_CURSOR_SEQ NC_FITQ2_SPLIT_AR1 NC_FITQ2_SPLIT_AR1_MIN_T NC_FITQ2_SPLIT_AR1_MAX_T NC_FITQ2_GRAPH_NODE_PRIO NC_FITQ2_GRAPH_PRIO_MIN_T NC_FITQ2_GRAPH_PRIO_MAX_T NC_FITQ2_MOE_OG10 NC_FITQ2_OVERLAP_ROUTED_UP NC_DUMP_MTP_H NC_DUMP_MTP_H_MAX
+  NC_TRUNK_TOP_K NC_ROUTED_SCALE NC_ADAPTER_PATH
+  NC_FITQ2_MOE_M64 NC_FITQ2_MOE_M64_L2MODE NC_FITQ2_MOE_M64_W1_LDSM NC_FITQ2_MOE_M64_W2_LDSM NC_FITQ2_MOE_M128 NC_FITQ2_MOE_M128_MIN_T NC_FITQ2_DECODE_MOE_MAX_T NC_FITQ2_WIDE_VEC4 NC_FITQ2_AR_V2 NC_FITQ2_OVERLAP_RED_SH NC_FITQ2_DECODE_M32 NC_FITQ2_SEQ_PREFILL NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_TP2_VISION_RANK1 NC_FITQ2_WIDE_LAZY NC_FITQ2_WIDE_A8_MIXER NC_FITQ2_WIDE_A8_TILE NC_FITQ2_FUSE_AR_A8 NC_FITQ2_MOE_W2_NOATOMIC NC_FITQ2_FUSE_MOE_F32 NC_FLASH_SPLIT_COND_TRUNK NC_FITQ2_PIPE_SUB3 NC_PF_CTAS NC_PF_KB NC_PF_TAB NC_GPU_TS NC_TP_SPIN NC_RDMA_CMD NC_PREFILL_BALANCED NC_P7A_STRIPE_V2 NC_RDMA_HOP_TS NC_FITQ2_OPTC_256X128 NC_FITQ2_256X128_TAIL NC_FITQ2_OPTC_MIN_T NC_FITQ2_MCHUNK_FIX NC_P7A_STAGE23_V2 NC_P7A_HOIST_WQ_EXP NC_P7A_SPLIT_S2 NC_FITQ2_A8_GDP_AG NC_FITQ2_OWNER_FFN NC_FITQ2_OWNER_FFN_SHADOW NC_FITQ2_QP_SMQA NC_FITQ2_QP_SMQA_MIN_T NC_FITQ2_QP_SMQA_WEIGHTS NC_SMQA_H32_FP8 NC_SMQA_H32_A2 NC_GDP_PREP_V2_OPT NC_GDP_WY_PREP_PAIR NC_GDP_WY_SCAN_CPASYNC NC_GDP_H20_TF32 NC_GDP_H20_2VT NC_FITQ2_TP2_PACKED_2048 NC_FITQ2_TP2_OWNED_WIDE NC_FITQ2_TP2_GDP_MOE_OVERLAP NC_FITQ2_TP2_OWNER_SHARED_W2 NC_FITQ2_TP2_SMQA_MOE_OVERLAP NC_FITQ2_TP2_WIN3_STRIPES NC_FITQ2_TP2_WIN3_HOIST NC_FITQ2_TP2_GDP_SMQA_5CPQ NC_R30_LOG_SPEC NC_R31_PROD_SPEC_LOG NC_DUMP_MTP_H_DEPTH NC_MTP_CACHE_ROW_PAR NC_RDMA_MOE_UNPACK_FLAT NC_RDMA_MOE_UNPACK_FLAT_MIN_T NC_FITQ2_GDP_OWNER_WO NC_FITQ2_GDP_OWNER_WO_WEIGHTS NC_FITQ2_S3_TRAIN_MACROS NC_FITQ2_S3_HOIST_SC NC_FITQ2_MOE_W1_MAGIC NC_FITQ2_CURSOR_SEQ NC_FITQ2_SPLIT_AR1 NC_FITQ2_SPLIT_AR1_MIN_T NC_FITQ2_SPLIT_AR1_MAX_T NC_FITQ2_GRAPH_NODE_PRIO NC_FITQ2_GRAPH_PRIO_MIN_T NC_FITQ2_GRAPH_PRIO_MAX_T NC_FITQ2_MOE_OG10 NC_FITQ2_OVERLAP_ROUTED_UP NC_DUMP_MTP_H NC_DUMP_MTP_H_MAX NC_FITQ2_RAGGED_RED_GRID NC_FITQ2_P12R_TC_BK128 NC_FITQ2_P12R_MSPLIT NC_TP2_WIN3_STRIPES_V36 NC_FLASH_RB_SW NC_FITQ2_MTP_LINEAR_MX8_PREFILL NC_FITQ2_TP2_5CPQ_MIN_T NC_FITQ2_TP2_DSA_SP_MIN_LONG NC_PREFILL_MAX_CHUNK NC_FITQ2_MTP_LINEAR_MXFP8 NC_FITQ2_MTP_EXPERTS_MXFP4 NC_FITQ2_BF16_P12 NC_V7_MULTI_CLIFF16 NC_V7_MULTI_C2 NC_V7_MULTI_C3 NC_V7_MULTI_C4
   NC_USE_PCA_DRAFT NC_PCA_K NC_PCA_MAX_B NC_USE_BLOCK_VERIFY NC_STOCHASTIC_COPY NC_STOCH_COPY_MIN_LEN NC_STOCH_COPY_CONC_MIN_LEN
   NC_MTP_CACHE_ONLY NC_USE_BATCHED_SMQA NC_DRAFT_TEMP_SCALE NC_DRAFT_MIN_P
   NC_DRAFT_TEMP_D0 NC_DRAFT_TEMP_D1 NC_DRAFT_TEMP_D2 NC_DRAFT_TEMP_D3
@@ -606,7 +716,7 @@ NC_FORWARD_ENV_VARS=(
   NC_W2_KMAJOR NC_DSA_SHARED_PREFIX NC_DSA_DENSE_BQ4 NC_STREAM_PRIO
   NC_PV_TELEMETRY NC_TRUNK_GRAPH NC_MTP_GRAPH NC_ALLOC_R_BASE NC_ALLOC_R_EXTRA
   NC_TP_BACKEND NC_TP_ROCE_HCA NC_TP_ROCE_GID
-  NC_RDMA_MESH NC_RDMA_HCAS NC_RDMA_PROXY_CPU NC_RDMA_L2PF_KB NC_RDMA_DUAL_RAIL_BYTES NC_RDMA_PIPE_RSAG NC_RDMA_PEER_STRIPE NC_RDMA_PIPE_CONT
+  NC_RDMA_MESH NC_RDMA_HCAS NC_RDMA_PROXY_CPU NC_RDMA_L2PF_KB NC_RDMA_DUAL_RAIL_BYTES NC_RDMA_PIPE_RSAG NC_RDMA_PEER_STRIPE NC_RDMA_PIPE_CONT NC_RDMA_RING_SMALL_CTA
   NC_SHARD_LM_HEAD NC_COALESCE_MOE_AR NC_FUSED_AR_WIDE
   NC_SHARD_MOE_UP NC_SHARD_MOE_PRE NC_SHARD_MTP_LINEAR NC_DIST_STOCH_VERIFY NC_TP4_MTP_GRAPHS NC_MOE_DIRECT_W1_GATHER NC_PREFILL_KSHARD_UP NC_PREFILL_RDMA_OVERLAP NC_PREFILL_RDMA_WIN2
   NC_FLASH_TC_PREFILL NC_FLASH_SMQA_H8_V2 NC_MOE_W1_FLASH1536 NC_TP4_CUDA_GRAPHS NC_PREFILL_PROFILE NC_STEP_PROFILE NC_GDP_WY_MACRO
@@ -618,8 +728,8 @@ NC_FORWARD_ENV_VARS=(
   NC_FLASH_V5_FUSE_MOE_PRE NC_FLASH_V5_SHARED_W1_SPLITK NC_FLASH_V5_PRE_K4
   NC_FLASH_V6_COND_GRAPH NC_V6_COND_FIXED_K NC_V6_COND_KMIN NC_V6_COND_KMAX NC_V6_COND_RHO NC_V6_COND_C2 NC_V6_COND_C3 NC_V6_COND_C4 NC_V6_COND_Q4 NC_V6_COND_C5 NC_V6_COND_Q5 NC_SMQA_H16_V2 NC_DSA_DENSE_FAST NC_FLASH_V6_PIPE_SHARED
   NC_FITQ2_MOE_K128 NC_FITQ2_MOE_OGROUPED NC_FITQ2_PCA_KLOC
-  NC_FLASH_V7_W2_DIRECT NC_FLASH_V7_MOE_TILE4 NC_FLASH_V7_DSA_SP NC_FLASH_V7_DSA_SP_MIN_LONG NC_FLASH_V7_FUSED_MULTI NC_V7_MULTI_FIXED_K NC_V7_MULTI_RHO_SCALE NC_V7_MULTI_RCAP NC_V7_MULTI_K4 NC_FLASH_V7_MULTI_B8 NC_V7_MULTI_B8_CLIFF NC_V7_MULTI_B8_C2 NC_V7_MULTI_B8_RHO
-  NC_FITQ2_PCA_U8_SHADOW NC_FITQ2_OPTC_SHADOW NC_FITQ2_WIN3_PIPE NC_GDP_WY_PREP_V2 NC_GDP_WY_PERSIST NC_FITQ2_WIDE_FFN NC_PV_TELEMETRY
+  NC_FLASH_V7_W2_DIRECT NC_FLASH_V7_MOE_TILE4 NC_FLASH_V7_DSA_SP NC_FLASH_V7_DSA_SP_MIN_LONG NC_FLASH_V7_FUSED_MULTI NC_GRAPH_CACHE_MAX NC_V7_MULTI_FIXED_K NC_V7_MULTI_RHO_SCALE NC_V7_MULTI_RCAP NC_V7_MULTI_K4 NC_FLASH_V7_MULTI_B8 NC_V7_MULTI_B8_CLIFF NC_V7_MULTI_B8_C2 NC_V7_MULTI_B8_RHO
+  NC_FITQ2_PCA_U8_SHADOW NC_FITQ2_OPTC_SHADOW NC_FITQ2_OPTC_CAP_MIB NC_V6_ALLOW_K5 NC_FITQ2_WIN3_PIPE NC_GDP_WY_PREP_V2 NC_GDP_WY_PERSIST NC_FITQ2_WIDE_FFN NC_PV_TELEMETRY
 )
 
 tp4_rank_env() {
@@ -630,17 +740,6 @@ tp4_rank_env() {
     -e "NC_TP_RANK=${r}"
     -e "NC_TP_MASTER=${MASTER_ADDR}"
     -e "NC_TP_MASTER_PORT=${MASTER_PORT}"
-    -e "NCCL_COMM_ID=${MASTER_ADDR}:${NCCL_PORT}"
-    -e "NCCL_IB_DISABLE=0"
-    -e "NCCL_IB_HCA=${NODE_HCAS[r]}"
-    -e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}"
-    -e "NCCL_P2P_DISABLE=1"
-    -e "NCCL_SHM_DISABLE=1"
-    -e "NCCL_RUNTIME_CONNECT=1"
-    -e "NCCL_CUMEM_ENABLE=1"
-    -e "NCCL_CUMEM_HOST_ENABLE=0"
-    -e "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
-    -e "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
   )
   if [[ "${NC_TP2_SHARD:-0}" == 1 ]]; then
     [[ "$TP" == 2 && "$FITQ" == 1 ]] || die "KV sharding requires FITQ2 TP=2"
@@ -648,11 +747,35 @@ tp4_rank_env() {
       --mount type=bind,src=/run/spark-attic,dst=/run/spark-attic,readonly
       --mount type=bind,src=/etc/spark-attic/key,dst=/etc/spark-attic/key,readonly)
   fi
-  if [[ -n "${NODE_GID[r]:-}" ]]; then
-    RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
-  fi
-  if [[ -n "${NCCL_PROTO:-}" ]]; then
-    RANK_ENV+=(-e "NCCL_PROTO=${NCCL_PROTO}")
+  if [[ "${TOPO:-mesh}" == "ring" ]]; then
+    RANK_ENV+=(
+      -e "NC_RDMA_TOPO=ring"
+      -e "NC_RDMA_RING=1"
+      -e "NC_RDMA_RING_PEER_CW=${RING_CW[r]}"
+      -e "NC_RDMA_RING_PEER_CCW=${RING_CCW[r]}"
+      -e "NC_RDMA_RING_DEV_CW=${RING_DEV_CW[r]}"
+      -e "NC_RDMA_RING_DEV_CCW=${RING_DEV_CCW[r]}"
+    )
+  else
+    RANK_ENV+=(
+      -e "NCCL_COMM_ID=${MASTER_ADDR}:${NCCL_PORT}"
+      -e "NCCL_IB_DISABLE=0"
+      -e "NCCL_IB_HCA=${NODE_HCAS[r]}"
+      -e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}"
+      -e "NCCL_P2P_DISABLE=1"
+      -e "NCCL_SHM_DISABLE=1"
+      -e "NCCL_RUNTIME_CONNECT=1"
+      -e "NCCL_CUMEM_ENABLE=1"
+      -e "NCCL_CUMEM_HOST_ENABLE=0"
+      -e "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
+      -e "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
+    )
+    if [[ -n "${NODE_GID[r]:-}" ]]; then
+      RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
+    fi
+    if [[ -n "${NCCL_PROTO:-}" ]]; then
+      RANK_ENV+=(-e "NCCL_PROTO=${NCCL_PROTO}")
+    fi
   fi
   for var in "${NC_FORWARD_ENV_VARS[@]}"; do
     if [[ -n "${!var:-}" ]]; then

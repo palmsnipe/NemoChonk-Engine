@@ -17,11 +17,14 @@ if [[ -z "${NC_DENSE_PREFILL_MX8+x}" && -z "${NC_MOE_PREFILL_QMMA+x}" ]] && comm
   if [[ "${_nc_cap}" == "12.1" ]]; then
     export NC_DENSE_PREFILL_MX8=15
     export NC_MOE_PREFILL_QMMA=1
+    if [[ -z "${MAX_BATCH+x}" && "${MODEL_DIR}" == *Nano* ]]; then
+      export MAX_BATCH=8192
+    fi
   fi
 fi
 
 USE_SYSTEMD=0
-if command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
+if [[ "${NC_USE_SYSTEMD:-auto}" != "0" ]] && command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
   USE_SYSTEMD=1
 fi
 
@@ -35,8 +38,14 @@ ENGINE_ARGS=(
   --mtp "${MTP_STEPS}"
   --serve-socket "${SOCK_PATH}"
 )
+if [[ -n "${MAX_BATCH:-}" ]]; then
+  ENGINE_ARGS+=(--max-batch "${MAX_BATCH}")
+fi
 if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" ]]; then
   ENGINE_ARGS+=(--pca-sidecar "${PCA_SIDECAR}")
+fi
+if [[ -n "${WEIGHT_OVERLAY:-}" ]]; then
+  ENGINE_ARGS+=(--weight-overlay "${WEIGHT_OVERLAY}")
 fi
 
 HTTP_ARGS=(
@@ -68,7 +77,10 @@ ENV_VARS=(
   NC_MAX_VERIFY_ROWS NC_PARTIAL_SPEC_BUCKETS NC_PARTIAL_SPEC_MAX_B NC_SMQA_INT4
   NC_PREFILL_CURSOR NC_PREFILL_QUANTUM_MS NC_PREFILL_MIXED_CHUNK NC_PREFILL_CURSOR_MIN_LEN NC_VISION_CURSOR NC_ADMISSION_CREDIT_PCT
   NC_W2_KMAJOR NC_DSA_SHARED_PREFIX NC_DSA_DENSE_BQ4 NC_STREAM_PRIO
-  NC_PV_TELEMETRY NC_TRUNK_GRAPH NC_MTP_GRAPH NC_ALLOC_R_BASE NC_ALLOC_R_EXTRA
+  NC_W1_NANO_FAST NC_W2_WC NC_W2_SK8_MAX_T NC_WIDE_VEC4_NANO
+  NC_GDP_WY_PREP_V2 NC_GDP_PREP_V2_OPT NC_STOCH_COPY_MIN_LEN NC_TUNE_FILE
+  NC_SMQA_H16_V2 NC_W2_SX NC_BF16_P12 NC_WIDE_DEFER NC_PV_TELEMETRY NC_TRUNK_GRAPH NC_MTP_GRAPH NC_ALLOC_R_BASE NC_ALLOC_R_EXTRA
+  NC_MX8_SB_LN NC_MX8_SB_254 NC_MX8_SB_SC4 NC_PREFILL_PROFILE NC_MOE_W2_QMMA_BN NC_MOE_W1_2X4 NC_DSA_DENSE_FAST
 )
 
 HTTP_ENV_VARS=(

@@ -20,12 +20,14 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterator
 
+from PIL import UnidentifiedImageError
+
 # Prevent CPU thread oversubscription across multiprocess HTTP/tokenizer workers
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools, split_think_prefix
+from tekken_tokenizer import IMAGE_FORMATS, TekkenTokenizer, legacy_tool_calls, new_call_id, split_think_prefix
 
 
 class ShmImageRingClient:
@@ -147,6 +149,8 @@ class ReusePortThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, RequestHandlerClass, reuse_port: bool = False):
         self._reuse_port = reuse_port
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, RequestHandlerClass)
 
     def server_bind(self) -> None:
@@ -417,6 +421,19 @@ def _thinking_disabled(body: dict[str, Any], effort: Any) -> tuple[bool, str]:
     return False, ""
 
 
+def _extract_response_format_schema(body: dict[str, Any]) -> str | None:
+    """Return canonical JSON schema string for json_object / json_schema, or None for text/omitted."""
+    rf = body.get("response_format")
+    if rf is None or (isinstance(rf, dict) and rf.get("type") == "text"):
+        return None
+    if rf.get("type") == "json_object":
+        return '{"type":"object"}'
+    if rf.get("type") == "json_schema":
+        js = rf["json_schema"]
+        return json.dumps(js["schema"], separators=(",", ":"))
+    return None
+
+
 def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
     """Validate chat options before encoding the tool constraints."""
     kwargs = body.get("chat_template_kwargs")
@@ -430,17 +447,85 @@ def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
         if not isinstance(rf, dict):
             return (
                 "response_format",
-                f"Invalid response_format={rf!r}: expected an object with type='text' or omitted.",
+                f"Invalid response_format={rf!r}: expected an object with type='text', 'json_object', or 'json_schema'.",
             )
         rf_type = rf.get("type")
-        if rf_type != "text":
+        if rf_type in ("text", "json_object"):
+            pass
+        elif rf_type == "json_schema":
+            js = rf.get("json_schema")
+            if not isinstance(js, dict) or not isinstance(js.get("schema"), dict):
+                return (
+                    "response_format",
+                    "Invalid response_format.json_schema: expected an object containing a dict 'schema'.",
+                )
+            schema_obj = js["schema"]
+            try:
+                import jsonschema  # type: ignore
+                jsonschema.Draft202012Validator.check_schema(schema_obj)
+            except ImportError:
+                pass
+            except Exception as exc:
+                return "response_format", f"Invalid JSON Schema: {exc}"
+        else:
             return (
                 "response_format",
-                f"Unsupported response_format type={rf_type!r}: this server does not enforce "
-                "structured output or JSON constraints (only omitted or {'type': 'text'} is supported).",
+                f"Unsupported response_format type={rf_type!r}: expected 'text', 'json_object', or 'json_schema'.",
             )
 
     return None
+
+
+def _recover_reasoning_calls(tokenizer: Any, gen_ids: list[int], tools: Any, in_think: bool) -> list[dict[str, Any]]:
+    """Calls the model made without closing [THINK] first, which would otherwise end the turn as reasoning.
+
+    Only for a reply that is still thinking when it ends. Every call must start with the real [TOOL_CALLS]
+    token and reach its arguments at the real [ARGS] token (not the same characters typed out), name an
+    offered tool and carry a complete JSON object, and the calls must run to the very end of the reply.
+    Anything else stays reasoning.
+    """
+    think_open = tokenizer.special_id("[THINK]")
+    think_close = tokenizer.special_id("[/THINK]")
+    call_id = tokenizer.special_id("[TOOL_CALLS]")
+    starts: list[int] = []
+    for i, tok in enumerate(gen_ids):
+        if tok == think_open:
+            in_think, starts = True, []
+        elif tok == think_close:
+            in_think, starts = False, []
+        elif tok == call_id and in_think:
+            starts.append(i)
+    if not in_think or not starts:
+        return []
+    names = {t.get("function", {}).get("name") for t in tools or [] if isinstance(t, dict)}
+    decoder = json.JSONDecoder()
+    args_tok, id_tok = tokenizer.special_id("[ARGS]"), tokenizer.special_id("[CALL_ID]")
+
+    def text(ids: list[int]) -> str:
+        return tokenizer.decode_ids(ids, skip_special=True).strip()
+
+    for si in range(len(starts)):
+        calls: list[dict[str, Any]] = []
+        # each call from this one on: the tokens up to the next call token, or to the end of the reply
+        for a, b in zip(starts[si:], [*starts[si + 1:], len(gen_ids)]):
+            seg = gen_ids[a + 1:b]
+            if args_tok not in seg:
+                break
+            sep = seg.index(args_tok)
+            head, rest = seg[:sep], text(seg[sep + 1:])
+            cut = head.index(id_tok) if id_tok in head else len(head)
+            name = text(head[:cut])
+            try:
+                args, end = decoder.raw_decode(rest)
+            except (ValueError, RecursionError):
+                break
+            if name not in names or not isinstance(args, dict) or rest[end:]:
+                break
+            calls.append({"id": text(head[cut + 1:]) or new_call_id(), "type": "function",
+                          "function": {"name": name, "arguments": rest}})
+        else:
+            return calls
+    return []
 
 
 class _ToolCallStreamer:
@@ -449,113 +534,69 @@ class _ToolCallStreamer:
     Streams:
       [TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json>([TOOL_CALLS]...)*
     emitting header and argument chunks immediately so clients never hit
-    idle stream timeouts while generating large multi-file tool calls. Falls back
-    to legacy JSON parsing via `split_reasoning_and_tools` if `[ARGS]` never appears.
+    idle stream timeouts while generating large multi-file tool calls. As in `TekkenTokenizer.split_reply`,
+    only the `[ARGS]` and `[CALL_ID]` tokens split a call: the same characters typed out are text. Falls back
+    to legacy JSON parsing via `legacy_tool_calls` if `[ARGS]` never appears.
+    If that finds no call either, `finish` returns the text as content.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, tokenizer: Any) -> None:
+        self.args_tok = tokenizer.special_id("[ARGS]")
+        self.id_tok = tokenizer.special_id("[CALL_ID]")
         self.active = False
-        self.mode = "header"  # "header" | "args"
-        self.header_buf = ""
-        self.args_pending = ""
+        self.part = "name"  # "name" | "id" | "args" of a call, or "text" after an [ARGS] with no name before it
+        self.name = ""
+        self.call_id = ""
+        self.earlier_names: list[str] = []
+        self.uncalled_text = ""  # the reply after the first call token, in case no call follows
+        self.saw_args = False
         self.index = -1
         self.emitted_any = False
 
-    def start_call(self) -> list[dict[str, Any]]:
-        deltas: list[dict[str, Any]] = []
-        if self.active and self.mode == "args":
-            deltas.extend(self._flush_args(final=True))
+    def start_call(self) -> None:
+        if self.index < 0 or self.part == "args":  # a token that started no call takes no index
+            self.index += 1
         self.active = True
-        self.mode = "header"
-        self.header_buf = ""
-        self.args_pending = ""
-        self.index += 1
-        return deltas
+        self.earlier_names.append(self.name)
+        self.part, self.name, self.call_id = "name", "", ""
 
-    def _emit_header_and_tail(self, head: str, tail: str) -> list[dict[str, Any]]:
-        call_id = new_call_id()
-        if "[CALL_ID]" in head:
-            name_part, id_part = head.split("[CALL_ID]", 1)
-            name = name_part.strip()
-            if id_part.strip():
-                call_id = id_part.strip()
-        else:
-            name = head.strip()
-        deltas: list[dict[str, Any]] = []
-        if name:
+    def feed(self, piece: str, tok: int | None = None) -> list[dict[str, Any]]:
+        """`piece` is the text of one or more tokens, `tok` the token when it is a single one."""
+        if not self.active:
+            return []
+        if self.part == "args":
+            return [{"index": self.index, "function": {"arguments": piece}}] if piece else []
+        if tok == self.args_tok and self.part != "text":
+            self.saw_args = True
+            name = self.name.strip()
+            if not name:
+                self.part = "text"
+                return []
+            self.part = "args"
             self.emitted_any = True
-            deltas.append(
-                {
-                    "index": self.index,
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": ""},
-                }
-            )
-            self.mode = "args"
-            if tail:
-                deltas.extend(self._push_args(tail))
-        else:
-            # Degenerate empty name; fall back to buffering until done
-            self.header_buf = head + "[ARGS]" + tail
-        return deltas
-
-    def _push_args(self, text: str) -> list[dict[str, Any]]:
-        if not text:
-            return []
-        self.args_pending += text
-        # Strip complete EOS markers and hold back only a short possible prefix of "</s>".
-        self.args_pending = self.args_pending.replace("</s>", "")
-        hold = 0
-        for k in (3, 2, 1):
-            if self.args_pending.endswith("</s>"[:k]):
-                hold = k
-                break
-        if hold:
-            emit = self.args_pending[:-hold]
-            self.args_pending = self.args_pending[-hold:]
-        else:
-            emit = self.args_pending
-            self.args_pending = ""
-        if not emit:
-            return []
-        return [{"index": self.index, "function": {"arguments": emit}}]
-
-    def _flush_args(self, final: bool = False) -> list[dict[str, Any]]:
-        if not self.args_pending:
-            return []
-        emit = self.args_pending.replace("</s>", "") if final else self.args_pending
-        self.args_pending = ""
-        if not emit:
-            return []
-        return [{"index": self.index, "function": {"arguments": emit}}]
-
-    def feed(self, piece: str) -> list[dict[str, Any]]:
-        if not self.active or not piece:
-            return []
-        if self.mode == "header":
-            self.header_buf += piece
-            if "[ARGS]" in self.header_buf:
-                head, tail = self.header_buf.split("[ARGS]", 1)
-                self.header_buf = ""
-                return self._emit_header_and_tail(head, tail)
-            return []
-        return self._push_args(piece)
+            return [{"index": self.index, "id": self.call_id.strip() or new_call_id(), "type": "function",
+                     "function": {"name": name, "arguments": ""}}]
+        if tok == self.id_tok and self.part == "name":
+            self.part = "id"
+        elif self.part == "name":
+            self.name += piece
+        elif self.part == "id":
+            self.call_id += piece
+        self.uncalled_text += piece
+        return []
 
     def finish(self) -> tuple[list[dict[str, Any]], str]:
         """Returns (final_tool_call_deltas, leftover_content_if_unparsed)."""
-        if not self.active:
+        if not self.active or self.emitted_any:
             return [], ""
-        if self.mode == "args":
-            return self._flush_args(final=True), ""
-        # Never saw [ARGS]: fall back to legacy JSON tool-call parsing
-        if not self.emitted_any and self.header_buf:
-            _, leftover, parsed = split_reasoning_and_tools("[TOOL_CALLS]" + self.header_buf)
-            if parsed:
-                self.emitted_any = True
-                return [{"index": ti, **tc} for ti, tc in enumerate(parsed)], ""
-            return [], leftover
-        return [], ""
+        if not self.saw_args:  # fall back to legacy JSON tool-call parsing
+            for name in (*self.earlier_names, self.name):
+                parsed = legacy_tool_calls(name)
+                if parsed:
+                    self.emitted_any = True
+                    return [{"index": ti, **tc} for ti, tc in enumerate(parsed)], ""
+        # No call at all: the text after the token is part of the answer
+        return [], self.uncalled_text
 
 
 class EngineClient:
@@ -569,6 +610,30 @@ class EngineClient:
             s.sendall(b'{"health":true}\n')
             data = s.recv(8192).decode("utf-8")
             return json.loads(data.strip())
+
+    def score(self, prompt_ids: list[int]) -> dict[str, Any]:
+        """Request per-token prompt NLL from the engine's score command."""
+        ipc_timeout = max(600.0, float(os.environ.get("NC_IPC_TIMEOUT", "600")))
+        cmd = {"score": 1, "prompt_ids": prompt_ids}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(ipc_timeout)
+            s.connect(self.sock_path)
+            s.sendall((json.dumps(cmd) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8").strip()
+        if not raw:
+            raise EngineError("the engine closed the score request before it finished")
+        reply = json.loads(raw)
+        if not reply.get("ok"):
+            raise EngineError(str(reply.get("error") or "score request failed"))
+        return reply
 
     def stream_tokens(self, payload: dict[str, Any], keepalive_s: float = 0.0) -> Iterator[dict[str, Any]]:
         ipc_timeout = float(os.environ.get("NC_IPC_TIMEOUT", "600"))
@@ -599,6 +664,15 @@ class EngineClient:
                     yield ev
 
 
+def _as_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     max_slots = max(1, int(h.get("max_slots", 1)))
     max_seq = max(1, int(h.get("max_seq_len", 1048576)))
@@ -614,7 +688,19 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     queries = int(h.get("prefix_cache_queries", 0))
     mtp_d = int(h.get("mtp_drafted_total", 0))
     mtp_a = int(h.get("mtp_accepted_total", 0))
+    copy_p = _as_nonneg_int(h.get("copy_draft_proposed_total", 0))
     copy_a = int(h.get("copy_draft_accepted_total", 0))
+    prefill_us = _as_nonneg_int(h.get("gpu_prefill_us_total", 0))
+    raw_decode_us = h.get("gpu_decode_us_by_b")
+    if isinstance(raw_decode_us, (list, tuple)):
+        decode_us = [_as_nonneg_int(x) for x in raw_decode_us[:16]]
+        decode_us.extend([0] * (16 - len(decode_us)))
+    else:
+        decode_us = [0] * 16
+    idle_us = _as_nonneg_int(h.get("gpu_idle_us_total", 0))
+    overhead_us = _as_nonneg_int(h.get("gpu_overhead_us_total", 0))
+    graph_capture_us = _as_nonneg_int(h.get("graph_capture_us_total", 0))
+    graph_capture_count = _as_nonneg_int(h.get("graph_capture_count_total", 0))
     lbl = f'model_name="{model_name}"'
     lines = [
         "# HELP nemochonk_up Engine health status (1=up).",
@@ -641,6 +727,9 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# HELP vllm:prefix_cache_queries_total Prefix cache query count.",
         "# TYPE vllm:prefix_cache_queries_total counter",
         f"vllm:prefix_cache_queries_total{{{lbl}}} {queries}",
+        "# HELP vllm:prompt_tokens_cached_total Cumulative prompt tokens served from prefix cache.",
+        "# TYPE vllm:prompt_tokens_cached_total counter",
+        f"vllm:prompt_tokens_cached_total{{{lbl}}} {c_tok}",
         "# HELP nemochonk_prompt_tokens_cached_total Cumulative prompt tokens served from hybrid prefix cache.",
         "# TYPE nemochonk_prompt_tokens_cached_total counter",
         f"nemochonk_prompt_tokens_cached_total{{{lbl}}} {c_tok}",
@@ -650,6 +739,9 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# HELP nemochonk_mtp_accepted_total Cumulative MTP speculative tokens accepted.",
         "# TYPE nemochonk_mtp_accepted_total counter",
         f"nemochonk_mtp_accepted_total{{{lbl}}} {mtp_a}",
+        "# HELP nemochonk_copy_draft_proposed_total Cumulative zero-cost copy-draft tokens proposed.",
+        "# TYPE nemochonk_copy_draft_proposed_total counter",
+        f"nemochonk_copy_draft_proposed_total{{{lbl}}} {copy_p}",
         "# HELP nemochonk_copy_draft_accepted_total Cumulative zero-cost copy-draft tokens accepted.",
         "# TYPE nemochonk_copy_draft_accepted_total counter",
         f"nemochonk_copy_draft_accepted_total{{{lbl}}} {copy_a}",
@@ -660,7 +752,53 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# TYPE nemochonk_max_slots gauge",
         f"nemochonk_max_slots{{{lbl}}} {max_slots}",
     ]
+    lines.extend([
+        "# HELP nemochonk_gpu_prefill_seconds_total Cumulative host wall time enclosing scheduler prefill phases (not CUDA-event kernel time).",
+        "# TYPE nemochonk_gpu_prefill_seconds_total counter",
+        f"nemochonk_gpu_prefill_seconds_total{{{lbl}}} {prefill_us / 1e6}",
+        "# HELP nemochonk_gpu_decode_seconds_total Cumulative host wall time enclosing scheduler decode phases by batch size (not CUDA-event kernel time).",
+        "# TYPE nemochonk_gpu_decode_seconds_total counter",
+    ])
+    for i, us in enumerate(decode_us):
+        batch = str(i + 1) if i < 15 else "16+"
+        lines.append(f'nemochonk_gpu_decode_seconds_total{{{lbl},batch="{batch}"}} {us / 1e6}')
+    lines.extend([
+        "# HELP nemochonk_gpu_idle_seconds_total Cumulative host wall time spent idle in the scheduler loop.",
+        "# TYPE nemochonk_gpu_idle_seconds_total counter",
+        f"nemochonk_gpu_idle_seconds_total{{{lbl}}} {idle_us / 1e6}",
+        "# HELP nemochonk_gpu_overhead_seconds_total Cumulative host wall time spent on scheduler overhead between phases.",
+        "# TYPE nemochonk_gpu_overhead_seconds_total counter",
+        f"nemochonk_gpu_overhead_seconds_total{{{lbl}}} {overhead_us / 1e6}",
+        "# HELP nemochonk_graph_capture_seconds_total Cumulative host wall time spent capturing CUDA graphs (non-additive subset of decode/prefill wall time).",
+        "# TYPE nemochonk_graph_capture_seconds_total counter",
+        f"nemochonk_graph_capture_seconds_total{{{lbl}}} {graph_capture_us / 1e6}",
+        "# HELP nemochonk_graph_capture_total Cumulative graph capture count.",
+        "# TYPE nemochonk_graph_capture_total counter",
+        f"nemochonk_graph_capture_total{{{lbl}}} {graph_capture_count}",
+    ])
     return "\n".join(lines) + "\n"
+
+
+def _nemochonk_metrics(stats: dict[str, Any], cached_tokens: int) -> dict[str, Any]:
+    """Per-request engine metrics shared by JSON and streaming chat responses."""
+    return {
+        "prefill_tok_s": stats.get("prefill_tok_s", 0.0),
+        "decode_tok_s": stats.get("decode_tok_s", 0.0),
+        "mtp_accept_pct": stats.get("mtp_accept_pct", 0.0),
+        "mtp_cycles": stats.get("mtp_cycles", 0),
+        "mtp_drafted": stats.get("mtp_drafted", 0),
+        "mtp_accepted": stats.get("mtp_accepted", 0),
+        "cached_tokens": cached_tokens,
+        "copy_draft_accepted": stats.get("copy_draft_accepted", 0),
+        "copy_draft_proposed": stats.get("copy_draft_proposed", 0),
+        "copy_len_prop": stats.get("copy_len_prop", [0, 0, 0, 0]),
+        "copy_len_acc": stats.get("copy_len_acc", [0, 0, 0, 0]),
+        "prefill_ms": stats.get("prefill_ms", 0.0),
+        "decode_ms": stats.get("decode_ms", 0.0),
+    }
+
+
+_BAD_IMAGE = f"unreadable image: supported formats are {', '.join(IMAGE_FORMATS)}"
 
 
 class EngineError(RuntimeError):
@@ -741,7 +879,9 @@ def _chat_events(tokenizer: TekkenTokenizer, client: EngineClient, req: dict[str
                 yield ev
                 continue
             if pending:
-                if token in delimiters:
+                # Preserve the call boundary when the upstream parser needs to
+                # interpret a thinking marker inside malformed tool text.
+                if token in delimiters or token in think_ids:
                     yield from pending
                     yield ev
                     yield from events
@@ -800,10 +940,16 @@ def make_handler(
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
 
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                self.close_connection = True
+
         def _cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key")
 
         def _client_gone(self) -> bool:
             """Whether the client closed its connection: readable with nothing to read."""
@@ -840,15 +986,36 @@ def make_handler(
             self.end_headers()
 
         def _check_auth(self) -> bool:
-            # Keyless 0.0.0.0:8888 by default; set API_KEY or NC_API_KEY to opt in to Bearer auth.
+            # Keyless 0.0.0.0:8888 by default; set API_KEY or NC_API_KEY to opt in to Bearer or x-api-key auth.
             expected = os.environ.get("API_KEY") or os.environ.get("NC_API_KEY") or ""
             if not expected:
                 return True
             hdr = self.headers.get("Authorization", "")
             if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:], expected):
                 return True
+            # Anthropic's clients; as bytes, because compare_digest refuses text that is not ASCII
+            if hmac.compare_digest(self.headers.get("x-api-key", "").encode(), expected.encode()):
+                return True
+            self._discard_body()
             self._send_json(401, {"error": "unauthorized"})
             return False
+
+        def _discard_body(self) -> None:
+            """Read and drop the body of a refused request. Left on a keep-alive connection, it is parsed as the next
+            request line, and http.server writes that line (the prompt) to the log."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            max_body = int(os.environ.get("NC_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
+            if "Transfer-Encoding" in self.headers or not 0 <= length <= max_body:
+                self.close_connection = True  # not worth reading, or of unknown length
+                return
+            while length > 0:
+                chunk = self.rfile.read(min(length, 65536))
+                if not chunk:
+                    break
+                length -= len(chunk)
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
@@ -909,9 +1076,9 @@ def make_handler(
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path.startswith("/v1/") and not self._check_auth():
+            if (path.startswith("/v1/") or path == "/tokenize") and not self._check_auth():
                 return
-            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/tokenize", "/v1/tokenize"):
                 # before the body is read: a caller probing an endpoint (POST /internal/persist with no body) gets
                 # 404, where the JSON check answered 400. The unread body would be the next request on this
                 # keep-alive connection, so it closes
@@ -944,6 +1111,8 @@ def make_handler(
                 self._handle_chat(body)
             elif path == "/v1/messages":
                 self._handle_anthropic_messages(body)
+            elif path in ("/tokenize", "/v1/tokenize"):
+                self._handle_tokenize(body)
             else:
                 self._handle_completion(body)
 
@@ -1058,19 +1227,32 @@ def make_handler(
                 tools = [tool for tool in tools if tool["function"]["name"] == selected]
 
             tmp_img_paths: list[str] = []
+            leases: list[Any] = []
             sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
             try:
-                prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools,
-                                                           continue_final=continue_final)
+                rf_schema = _extract_response_format_schema(body)
+                encode_kwargs: dict[str, Any] = {
+                    "reasoning_effort": effort,
+                    "tools": tools,
+                    "continue_final": continue_final,
+                }
+                if rf_schema is not None:
+                    encode_kwargs["response_format"] = body.get("response_format")
+                prompt_ids, images = tokenizer.encode_chat(messages, **encode_kwargs)
                 health = client.health()
                 max_seq = int(health["max_seq_len"])
                 if suffix:
                     suffix = _direct_suffix(tokenizer, suffix, health, len(prompt_ids))
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
-                if images:
+                if images and os.environ.get("NC_PRIVATE_VISION_SPOOL") == "1":
+                    import vision_spool
+                    for h, w, raw in images:
+                        path = vision_spool.stage(raw, leases)
+                        img_descs.append({"height": h, "width": w, "path": path})
+                elif images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
@@ -1126,10 +1308,13 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
+                if rf_schema is not None:
+                    req["json_schema"] = rf_schema
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
                 # prompt and dropping them would re-prefill the whole history, and a call ends the reply. The engine
                 # stops on the token inside the reasoning too, so such a reply keeps only its reasoning
-                no_call = tokenizer.special_id("[TOOL_CALLS]") if body.get("tool_choice") == "none" else None
+                call_tok = tokenizer.special_id("[TOOL_CALLS]")
+                no_call = call_tok if body.get("tool_choice") == "none" else None
                 one_call = body.get("parallel_tool_calls") is False
                 if no_call is not None:
                     req["stop_ids"].append(no_call)
@@ -1155,7 +1340,7 @@ def make_handler(
 
                     in_think = open_think
                     dropping = False
-                    tc_streamer = _ToolCallStreamer()
+                    tc_streamer = _ToolCallStreamer(tokenizer)
                     utf8_pending: list[int] = []
                     sse_buf = bytearray()
                     pending_stop_buf = ""
@@ -1186,7 +1371,10 @@ def make_handler(
                         if deltas:
                             _append_delta({"tool_calls": deltas})
 
-                    def _write_end_chunk(reason: str, p_toks: int, c_toks: int, g_toks: int, r_toks: int) -> bool:
+                    def _write_end_chunk(
+                        reason: str, p_toks: int, c_toks: int, g_toks: int, r_toks: int,
+                        stats: dict[str, Any] | None = None,
+                    ) -> bool:
                         end_chunk = {
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -1200,12 +1388,14 @@ def make_handler(
                                 "prompt_tokens_details": {"cached_tokens": c_toks},
                                 "completion_tokens_details": {"reasoning_tokens": r_toks},
                             },
+                            "nemochonk_metrics": _nemochonk_metrics(stats or {}, c_toks),
                         }
                         return _write_sse(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
 
                     stream_closed = False
                     finished = False
                     saw_eos = False
+                    seen_ids: list[int] = []
                     for ev in _chat_events(tokenizer, client, req, think_ids, budget, in_think=open_think):
                         if ev.get("keepalive"):
                             if sse_buf:
@@ -1223,9 +1413,10 @@ def make_handler(
                                 saw_eos = True
                                 continue
                             stream_gen_toks += 1
+                            seen_ids.append(tok)
                             if utf8_pending and tok < tokenizer.num_special:
                                 n_left = len(utf8_pending)
-                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 utf8_pending.clear()
                                 if leftover and not dropping:
                                     if tc_streamer.active:
@@ -1239,31 +1430,31 @@ def make_handler(
                                         _append_delta({"content": leftover})
                             if utf8_pending:
                                 utf8_pending.append(tok)
-                                piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                piece = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 if "\ufffd" in piece and len(utf8_pending) < 4:
                                     continue
                                 n_emitted = len(utf8_pending)
                                 utf8_pending.clear()
                             else:
-                                piece = tokenizer.decode_ids([tok], skip_special=False)
+                                piece = tokenizer.decode_ids([tok], skip_special=True)
                                 if "\ufffd" in piece:
                                     utf8_pending.append(tok)
                                     continue
                                 n_emitted = 1
-                            if piece == "[THINK]":
+                            if tok == think_ids[0]:
                                 in_think = True
                                 continue
-                            if piece == "[/THINK]":
+                            if tok == think_ids[1]:
                                 in_think = False
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think and one_call and tc_streamer.index >= 0:
+                            if tok == call_tok and not in_think and one_call and tc_streamer.emitted_any:
                                 # parallel_tool_calls false: the reply keeps its first call. The model still
                                 # finishes the rest, which is dropped, so the engine ends the request as usual
                                 dropping = True
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think:
+                            if tok == call_tok and not in_think:
                                 if pending_stop_buf:
                                     truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
                                     pending_stop_buf = ""
@@ -1281,20 +1472,17 @@ def make_handler(
                                         stream_closed = True
                                         break
                                     sse_buf.clear()
-                                _emit_tc_deltas(tc_streamer.start_call())
-                                if sse_buf:
-                                    if not _write_sse(sse_buf):
-                                        stream_closed = True
-                                        break
-                                    sse_buf.clear()
+                                tc_streamer.start_call()
                                 continue
                             if tc_streamer.active:
-                                _emit_tc_deltas(tc_streamer.feed(piece))
+                                _emit_tc_deltas(tc_streamer.feed(piece, tok))
                                 if ev.get("_flush") and sse_buf:
                                     if not _write_sse(sse_buf):
                                         stream_closed = True
                                         break
                                     sse_buf.clear()
+                                continue
+                            if not piece:  # a control token that marks nothing here
                                 continue
                             if in_think:
                                 stream_reasoning_toks += n_emitted
@@ -1328,7 +1516,7 @@ def make_handler(
                             finished = True
                             if utf8_pending:
                                 n_left = len(utf8_pending)
-                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
@@ -1347,8 +1535,18 @@ def make_handler(
                                 if tc_streamer.emitted_any:
                                     # a call cut off by max_tokens or the window has partial arguments: say length
                                     finish_reason = "tool_calls" if saw_eos else "length"
+                                elif stop_seqs:
+                                    pending_stop_buf = leftover_content
                                 elif leftover_content:
                                     _append_delta({"content": leftover_content})
+                            elif saw_eos and no_call is None:
+                                calls = _recover_reasoning_calls(tokenizer, seen_ids, body.get("tools"), open_think)
+                                if calls:
+                                    if one_call:
+                                        calls = calls[:1]
+                                    _emit_tc_deltas([{"index": i, **c} for i, c in enumerate(calls)])
+                                    finish_reason = "tool_calls"
+                                    print(f"[http] recovered {len(calls)} tool call(s) from reasoning", flush=True)
                             if pending_stop_buf:
                                 truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
                                 pending_stop_buf = ""
@@ -1368,6 +1566,7 @@ def make_handler(
                                 ev.get("cached_tokens", 0),
                                 ev.get("generated_tokens", 0),
                                 ev.get("reasoning_tokens", 0),
+                                ev,
                             ):
                                 stream_closed = True
                     if stopped_by_seq and not stream_closed:
@@ -1401,20 +1600,26 @@ def make_handler(
                     return
 
                 if forced:
-                    try:
-                        if stats.get("tool_header") is not True:
-                            raise ValueError("Missing engine confirmation")
-                        tool_calls = [forced.parse(tokenizer, gen_ids)]
-                    except (ValueError, RecursionError):
+                    if not stats or stats.get("tool_header") is not True:
                         self._send_json(502, {"error": {
                             "type": "server_error", "code": "invalid_tool_call",
                             "message": "The model did not complete a valid call to the requested function.",
                         }})
                         return
-                    reasoning, content = None, None
+                    try:
+                        tool_calls = [forced.parse(tokenizer, gen_ids)]
+                        reasoning, content = None, None
+                    except (ValueError, RecursionError):
+                        # Return a plain text 200 response with no tool_calls so OpenAI SDK clients can retry formatting.
+                        raw_ids = [t for t in gen_ids if t != tokenizer.eos_id]
+                        reasoning = None
+                        content = tokenizer.decode_ids(raw_ids, skip_special=True).strip()
+                        tool_calls = []
                 else:
                     reasoning, content, tool_calls = tokenizer.split_reply(
                         [think_ids[0], *gen_ids] if open_think else gen_ids)
+                    if saw_eos and no_call is None and not tool_calls:
+                        tool_calls = _recover_reasoning_calls(tokenizer, gen_ids, body.get("tools"), open_think)
                     if stop_seqs and content:
                         content, matched_stop = _find_stop_sequence(content, stop_seqs)
                         if matched_stop is not None:
@@ -1439,11 +1644,18 @@ def make_handler(
                 }
                 if forced and body.get("stream", False):
                     base = {"id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name}
-                    delta = {"role": "assistant", "tool_calls": [{"index": 0, **tool_calls[0]}]}
+                    if tool_calls:
+                        delta = {"role": "assistant", "tool_calls": [{"index": 0, **tool_calls[0]}]}
+                        finish = "tool_calls"
+                    else:
+                        delta = {"role": "assistant", "content": content or ""}
+                        finish = "stop" if saw_eos else "length"
                     first = {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
                     last = {
-                        **base, "usage": usage,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        **base,
+                        "usage": usage,
+                        "nemochonk_metrics": _nemochonk_metrics(stats, c_toks),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                     }
                     events = f"data: {json.dumps(first)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
                     self._send_text(200, events, "text/event-stream")
@@ -1463,23 +1675,12 @@ def make_handler(
                             }
                         ],
                         "usage": usage,
-                        "nemochonk_metrics": {
-                            "prefill_tok_s": stats.get("prefill_tok_s", 0.0),
-                            "decode_tok_s": stats.get("decode_tok_s", 0.0),
-                            "mtp_accept_pct": stats.get("mtp_accept_pct", 0.0),
-                            "mtp_cycles": stats.get("mtp_cycles", 0),
-                            "mtp_drafted": stats.get("mtp_drafted", 0),
-                            "mtp_accepted": stats.get("mtp_accepted", 0),
-                            "cached_tokens": c_toks,
-                            "copy_draft_accepted": stats.get("copy_draft_accepted", 0),
-                            "copy_draft_proposed": stats.get("copy_draft_proposed", 0),
-                            "copy_len_prop": stats.get("copy_len_prop", [0, 0, 0, 0]),
-                            "copy_len_acc": stats.get("copy_len_acc", [0, 0, 0, 0]),
-                            "prefill_ms": stats.get("prefill_ms", 0.0),
-                            "decode_ms": stats.get("decode_ms", 0.0),
-                        },
+                        "nemochonk_metrics": _nemochonk_metrics(stats, c_toks),
                     },
                 )
+            except UnidentifiedImageError:  # raised while the prompt is built, before any reply
+                self._send_json(400, {"error": {"message": _BAD_IMAGE, "type": "invalid_request_error",
+                                                "param": "messages", "code": "invalid_value"}})
             except EngineError as exc:
                 if not sse_open:
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
@@ -1503,6 +1704,8 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
+                if leases:
+                    vision_spool.release(leases)
                 for p in tmp_img_paths:
                     try:
                         os.unlink(p)
@@ -1548,18 +1751,28 @@ def make_handler(
                     return
 
             tmp_img_paths: list[str] = []
+            leases: list[Any] = []
             sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
             try:
-                prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools)
+                rf_schema = _extract_response_format_schema(body)
+                encode_kwargs_anth: dict[str, Any] = {"reasoning_effort": effort, "tools": tools}
+                if rf_schema is not None:
+                    encode_kwargs_anth["response_format"] = body.get("response_format")
+                prompt_ids, images = tokenizer.encode_chat(messages, **encode_kwargs_anth)
                 health = client.health()
                 max_seq = int(health["max_seq_len"])
                 if suffix:
                     suffix = _direct_suffix(tokenizer, suffix, health, len(prompt_ids))
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
-                if images:
+                if images and os.environ.get("NC_PRIVATE_VISION_SPOOL") == "1":
+                    import vision_spool
+                    for h, w, raw in images:
+                        path = vision_spool.stage(raw, leases)
+                        img_descs.append({"height": h, "width": w, "path": path})
+                elif images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
@@ -1607,7 +1820,10 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
-                no_call = tokenizer.special_id("[TOOL_CALLS]") if oai.get("tool_choice") == "none" else None
+                if rf_schema is not None:
+                    req["json_schema"] = rf_schema
+                call_tok = tokenizer.special_id("[TOOL_CALLS]")
+                no_call = call_tok if oai.get("tool_choice") == "none" else None
                 one_call = oai.get("parallel_tool_calls") is False
                 if no_call is not None:
                     req["stop_ids"].append(no_call)
@@ -1657,7 +1873,7 @@ def make_handler(
                     block_kind: str | None = None
                     in_think = False
                     dropping = False
-                    tc_streamer = _ToolCallStreamer()
+                    tc_streamer = _ToolCallStreamer(tokenizer)
                     seen_tool_ids: set[int] = set()
                     utf8_pending: list[int] = []
                     pending_stop_buf = ""
@@ -1763,21 +1979,39 @@ def make_handler(
                                 saw_eos = True
                                 continue
                             out_toks += 1
+                            if utf8_pending and tok < tokenizer.num_special:
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
+                                utf8_pending.clear()
+                                if leftover and not dropping:
+                                    if tc_streamer.active:
+                                        if not _emit_tc_deltas(tc_streamer.feed(leftover)):
+                                            stream_closed = True
+                                            break
+                                    elif in_think:
+                                        if not _emit_thinking(leftover):
+                                            stream_closed = True
+                                            break
+                                    elif stop_seqs:
+                                        pending_stop_buf += leftover
+                                    else:
+                                        if not _emit_text(leftover):
+                                            stream_closed = True
+                                            break
                             if utf8_pending:
                                 utf8_pending.append(tok)
-                                piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                piece = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 if "\ufffd" in piece and len(utf8_pending) < 4:
                                     continue
                                 utf8_pending.clear()
                             else:
-                                piece = tokenizer.decode_ids([tok], skip_special=False)
+                                piece = tokenizer.decode_ids([tok], skip_special=True)
                                 if "\ufffd" in piece:
                                     utf8_pending.append(tok)
                                     continue
-                            if piece == "[THINK]":
+                            if tok == think_ids[0]:
                                 in_think = True
                                 continue
-                            if piece == "[/THINK]":
+                            if tok == think_ids[1]:
                                 in_think = False
                                 if block_kind == "thinking" and not _close_block():
                                     stream_closed = True
@@ -1785,10 +2019,10 @@ def make_handler(
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think and one_call and tc_streamer.index >= 0:
+                            if tok == call_tok and not in_think and one_call and tc_streamer.emitted_any:
                                 dropping = True
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think:
+                            if tok == call_tok and not in_think:
                                 if pending_stop_buf:
                                     trunc, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
                                     pending_stop_buf = ""
@@ -1798,14 +2032,14 @@ def make_handler(
                                     if matched is not None:
                                         stopped_by_seq = matched
                                         break
-                                if not _emit_tc_deltas(tc_streamer.start_call()):
+                                tc_streamer.start_call()
+                                continue
+                            if tc_streamer.active:
+                                if not _emit_tc_deltas(tc_streamer.feed(piece, tok)):
                                     stream_closed = True
                                     break
                                 continue
-                            if tc_streamer.active:
-                                if not _emit_tc_deltas(tc_streamer.feed(piece)):
-                                    stream_closed = True
-                                    break
+                            if not piece:  # a control token that marks nothing here
                                 continue
                             if in_think:
                                 if not _emit_thinking(piece):
@@ -1835,7 +2069,7 @@ def make_handler(
                         elif ev.get("done"):
                             finished = True
                             if utf8_pending:
-                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
@@ -1849,7 +2083,9 @@ def make_handler(
                             if tc_streamer.active:
                                 final_tc_deltas, leftover_content = tc_streamer.finish()
                                 _emit_tc_deltas(final_tc_deltas)
-                                if not tc_streamer.emitted_any and leftover_content:
+                                if stop_seqs:
+                                    pending_stop_buf = leftover_content
+                                else:
                                     _emit_text(leftover_content)
                             if pending_stop_buf:
                                 trunc, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
@@ -2017,6 +2253,8 @@ def make_handler(
                         "usage": usage,
                     },
                 )
+            except UnidentifiedImageError:  # raised while the prompt is built, before any reply
+                self._send_anthropic_error(400, "invalid_request_error", _BAD_IMAGE)
             except EngineError as exc:
                 if not sse_open:
                     self._send_anthropic_error(500, "api_error", str(exc))
@@ -2040,38 +2278,102 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
+                if leases:
+                    vision_spool.release(leases)
                 for p in tmp_img_paths:
                     try:
                         os.unlink(p)
                     except OSError:
                         pass
 
-        def _handle_completion(self, body: dict[str, Any]) -> None:
+        def _handle_tokenize(self, body: dict[str, Any]) -> None:
             try:
-                prompt = body.get("prompt", "")
-                if not isinstance(prompt, str):
-                    self._send_json(400, {"error": "prompt must be a string"})
+                add_special = body.get("add_special_tokens", True)
+                if not isinstance(add_special, bool):
+                    self._send_json(400, {"error": "add_special_tokens must be a boolean"})
                     return
+                if "messages" in body and body["messages"] is not None:
+                    msgs = body["messages"]
+                    if not isinstance(msgs, list) or not msgs:
+                        self._send_json(400, {"error": "messages must be a non-empty list"})
+                        return
+                    ids, _ = tokenizer.encode_chat(msgs)
+                else:
+                    text = body.get("prompt") if "prompt" in body else body.get("text")
+                    if not isinstance(text, str):
+                        self._send_json(400, {"error": "prompt (or text) must be a string"})
+                        return
+                    ids = tokenizer.encode_text(text)
+                    if add_special:
+                        ids = [tokenizer.bos_id] + ids
+                try:
+                    max_seq = int(client.health().get("max_seq_len", 1048576))
+                except Exception:
+                    max_seq = 1048576
+                self._send_json(
+                    200,
+                    {
+                        "tokens": ids,
+                        "count": len(ids),
+                        "max_model_len": max_seq,
+                    },
+                )
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def _handle_completion(self, body: dict[str, Any]) -> None:
+            sse_open = False
+            try:
+                raw_prompt = body.get("prompt", "")
+                if isinstance(raw_prompt, list) and len(raw_prompt) == 1 and isinstance(raw_prompt[0], (str, list)):
+                    raw_prompt = raw_prompt[0]
+                raw_add_special = body.get("add_special_tokens")
+                if raw_add_special is not None and not isinstance(raw_add_special, bool):
+                    self._send_json(400, {"error": "add_special_tokens must be a boolean"})
+                    return
+                if isinstance(raw_prompt, str):
+                    add_special = True if raw_add_special is None else raw_add_special
+                    encoded = tokenizer.encode_text(raw_prompt)
+                    prompt_ids = ([tokenizer.bos_id] + encoded) if add_special else encoded
+                elif isinstance(raw_prompt, list) and all(type(t) is int and t >= 0 for t in raw_prompt):
+                    prompt_ids = list(raw_prompt)
+                    if raw_add_special is True and (not prompt_ids or prompt_ids[0] != tokenizer.bos_id):
+                        prompt_ids = [tokenizer.bos_id] + prompt_ids
+                else:
+                    self._send_json(400, {"error": "prompt must be a string or a list of non-negative token IDs"})
+                    return
+
+                if not prompt_ids:
+                    self._send_json(400, {"error": "prompt produced 0 tokens"})
+                    return
+
+                echo = bool(body.get("echo", False))
+                want_logprobs = body.get("logprobs") is not None and body.get("logprobs") is not False
+                want_prompt_logprobs = body.get("prompt_logprobs") is not None and body.get("prompt_logprobs") is not False
+                want_score = (echo and want_logprobs) or want_prompt_logprobs
+                stream = bool(body.get("stream", False))
                 raw_max = body.get("max_tokens")
                 if raw_max is not None:
-                    try:
-                        max_toks = _output_tokens(raw_max)
-                    except ValueError as exc:
-                        self._send_json(
-                            400,
-                            {
-                                "error": {
-                                    "message": f"Invalid max_tokens: {exc}",
-                                    "type": "invalid_request_error",
-                                    "param": "max_tokens",
-                                    "code": "invalid_value",
-                                }
-                            },
-                        )
-                        return
+                    if want_score and type(raw_max) is int and raw_max == 0:
+                        max_toks = 0
+                    else:
+                        try:
+                            max_toks = _output_tokens(raw_max)
+                        except ValueError as exc:
+                            self._send_json(
+                                400,
+                                {
+                                    "error": {
+                                        "message": f"Invalid max_tokens: {exc}",
+                                        "type": "invalid_request_error",
+                                        "param": "max_tokens",
+                                        "code": "invalid_value",
+                                    }
+                                },
+                            )
+                            return
                 else:
                     max_toks = self._resolve_default_output_limit(256)
-                prompt_ids = [tokenizer.bos_id] + tokenizer.encode_text(prompt)
                 try:
                     max_seq = int(client.health()["max_seq_len"])
                 except Exception:
@@ -2089,6 +2391,77 @@ def make_handler(
                         },
                     )
                     return
+
+                stop_seqs = _normalize_stop_sequences(body.get("stop"))
+                ignore_eos = bool(body.get("ignore_eos", False))
+                stop_ids = [] if ignore_eos else [tokenizer.eos_id]
+
+                if want_score:
+                    if len(prompt_ids) < 2:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": "Prompt logprobs require at least 2 prompt tokens.",
+                                    "type": "invalid_request_error",
+                                    "param": "prompt",
+                                    "code": "invalid_value",
+                                }
+                            },
+                        )
+                        return
+                    score_reply = client.score(prompt_ids)
+                    nlls = score_reply.get("nll") or []
+                    tok_strs: list[str] = []
+                    offsets: list[int] = []
+                    cur_off = 0
+                    for tid in prompt_ids:
+                        s = tokenizer.decode_ids([tid], skip_special=False)
+                        tok_strs.append(s)
+                        offsets.append(cur_off)
+                        cur_off += len(s)
+                    token_logprobs: list[float | None] = [None] + [-float(x) for x in nlls]
+                    prompt_lp_list: list[dict[str, Any] | None] = [None]
+                    for idx_p, nll_v in enumerate(nlls, start=1):
+                        tid = prompt_ids[idx_p]
+                        prompt_lp_list.append({
+                            str(tid): {
+                                "logprob": -float(nll_v),
+                                "decoded_token": tok_strs[idx_p],
+                            }
+                        })
+                    choice: dict[str, Any] = {
+                        "index": 0,
+                        "text": "".join(tok_strs) if echo else "",
+                        "finish_reason": "length" if max_toks == 0 else "stop",
+                    }
+                    if echo and want_logprobs:
+                        choice["logprobs"] = {
+                            "tokens": tok_strs,
+                            "token_logprobs": token_logprobs,
+                            "text_offset": offsets,
+                        }
+                    if want_prompt_logprobs:
+                        choice["prompt_logprobs"] = prompt_lp_list
+                    p_toks = int(score_reply.get("prompt_tokens", len(prompt_ids)))
+                    self._send_json(
+                        200,
+                        {
+                            "id": f"cmpl-{uuid.uuid4().hex[:16]}",
+                            "object": "text_completion",
+                            "created": int(time.time()),
+                            "model": model_name,
+                            "choices": [choice],
+                            "usage": {
+                                "prompt_tokens": p_toks,
+                                "completion_tokens": 0,
+                                "total_tokens": p_toks,
+                                "prompt_tokens_details": {"cached_tokens": 0},
+                            },
+                        },
+                    )
+                    return
+
                 req = {
                     "prompt_ids": prompt_ids,
                     "temperature": _num(body, "temperature", 1.0),
@@ -2096,10 +2469,138 @@ def make_handler(
                     "min_p": _num(body, "min_p", 0.005),
                     "max_tokens": max_toks,
                     "seed": _seed(body),
-                    "stop_ids": [tokenizer.eos_id],
+                    "stop_ids": stop_ids,
                 }
+                cmpl_id = f"cmpl-{uuid.uuid4().hex[:16]}"
+                created = int(time.time())
+
+                if stream:
+                    def _ensure_sse() -> None:
+                        nonlocal sse_open
+                        if sse_open:
+                            return
+                        self.send_response(200)
+                        self._cors_headers()
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        sse_open = True
+
+                    def _write_sse(payload_bytes: bytes) -> bool:
+                        _ensure_sse()
+                        try:
+                            self.wfile.write(payload_bytes)
+                            self.wfile.flush()
+                            return True
+                        except OSError:
+                            return False
+
+                    def _emit_chunk(text_piece: str, reason: str | None = None, usage: dict[str, Any] | None = None) -> bool:
+                        chunk: dict[str, Any] = {
+                            "id": cmpl_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "text": text_piece, "finish_reason": reason}],
+                        }
+                        if usage is not None:
+                            chunk["usage"] = usage
+                        return _write_sse(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+
+                    utf8_pending: list[int] = []
+                    pending_stop_buf = ""
+                    max_stop_len = max((len(s) for s in stop_seqs), default=0)
+                    stopped_by_seq = False
+                    saw_eos = False
+                    gen_toks = 0
+                    stats: dict[str, Any] = {}
+                    stream_closed = False
+
+                    for ev in client.stream_tokens(req, keepalive_s=5.0):
+                        if ev.get("keepalive"):
+                            if not _write_sse(b": keepalive\n\n"):
+                                stream_closed = True
+                                break
+                            continue
+                        if "error" in ev:
+                            if not sse_open:
+                                self._send_json(500, {"error": {"message": str(ev["error"]), "type": "server_error"}})
+                                return
+                            raise EngineError(str(ev["error"]))
+                        if "token" in ev:
+                            tok = int(ev["token"])
+                            if tok in stop_ids:
+                                saw_eos = True
+                                continue
+                            gen_toks += 1
+                            if utf8_pending:
+                                utf8_pending.append(tok)
+                                piece = tokenizer.decode_ids(utf8_pending, skip_special=True)
+                                if "\ufffd" in piece and len(utf8_pending) < 4:
+                                    continue
+                                utf8_pending.clear()
+                            else:
+                                piece = tokenizer.decode_ids([tok], skip_special=True)
+                                if "\ufffd" in piece:
+                                    utf8_pending.append(tok)
+                                    continue
+                            if not piece:
+                                continue
+                            if stop_seqs:
+                                pending_stop_buf += piece
+                                truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
+                                if matched is not None:
+                                    if truncated and not _emit_chunk(truncated):
+                                        stream_closed = True
+                                    pending_stop_buf = ""
+                                    stopped_by_seq = True
+                                    break
+                                if len(pending_stop_buf) >= max_stop_len:
+                                    flush_len = len(pending_stop_buf) - (max_stop_len - 1)
+                                    if not _emit_chunk(pending_stop_buf[:flush_len]):
+                                        stream_closed = True
+                                        break
+                                    pending_stop_buf = pending_stop_buf[flush_len:]
+                            else:
+                                if not _emit_chunk(piece):
+                                    stream_closed = True
+                                    break
+                        elif ev.get("done"):
+                            stats = ev
+                            break
+
+                    if not stream_closed:
+                        if utf8_pending:
+                            leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
+                            utf8_pending.clear()
+                            if leftover:
+                                if stop_seqs:
+                                    pending_stop_buf += leftover
+                                else:
+                                    _emit_chunk(leftover)
+                        if pending_stop_buf:
+                            truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
+                            if matched is not None:
+                                stopped_by_seq = True
+                            if truncated:
+                                _emit_chunk(truncated)
+                        p_toks = stats.get("prompt_tokens", len(prompt_ids))
+                        c_toks = stats.get("cached_tokens", 0)
+                        g_toks = stats.get("generated_tokens", gen_toks)
+                        reason = "stop" if (stopped_by_seq or saw_eos) else "length"
+                        usage = {
+                            "prompt_tokens": p_toks,
+                            "completion_tokens": g_toks,
+                            "total_tokens": p_toks + g_toks,
+                            "prompt_tokens_details": {"cached_tokens": c_toks},
+                        }
+                        _emit_chunk("", reason=reason, usage=usage)
+                        _write_sse(b"data: [DONE]\n\n")
+                    return
+
                 gen_ids: list[int] = []
-                stats: dict[str, Any] = {}
+                stats = {}
                 last_token: int | None = None
                 for ev in client.stream_tokens(req):
                     if "error" in ev:
@@ -2107,37 +2608,54 @@ def make_handler(
                         return
                     if "token" in ev:
                         last_token = int(ev["token"])
-                        if last_token != tokenizer.eos_id:
+                        if last_token not in stop_ids:
                             gen_ids.append(last_token)
                     elif ev.get("done"):
                         stats = ev
                 text = tokenizer.decode_ids(gen_ids, skip_special=True)
+                stopped_by_seq = False
+                if stop_seqs and text:
+                    text, matched = _find_stop_sequence(text, stop_seqs)
+                    stopped_by_seq = matched is not None
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
+                c_toks = stats.get("cached_tokens", 0)
                 g_toks = stats.get("generated_tokens", len(gen_ids))
                 reason = (
                     "length"
-                    if g_toks >= max_toks and last_token != 2 and last_token not in req["stop_ids"]
+                    if not stopped_by_seq and g_toks >= max_toks and last_token not in stop_ids
                     else "stop"
                 )
                 self._send_json(
                     200,
                     {
-                        "id": f"cmpl-{uuid.uuid4().hex[:16]}",
+                        "id": cmpl_id,
                         "object": "text_completion",
-                        "created": int(time.time()),
+                        "created": created,
                         "model": model_name,
                         "choices": [{"index": 0, "text": text, "finish_reason": reason}],
                         "usage": {
                             "prompt_tokens": p_toks,
                             "completion_tokens": g_toks,
                             "total_tokens": p_toks + g_toks,
+                            "prompt_tokens_details": {"cached_tokens": c_toks},
                         },
                     },
                 )
             except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+                if not sse_open:
+                    self._send_json(500, {"error": str(exc)})
+                else:
+                    try:
+                        self.wfile.write(f"data: {json.dumps({'error': {'message': str(exc)}})}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
 
     return Handler
+
+
+def _http_address(host: str, port: int) -> str:
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
 
 
 def _run_multiprocess_master(args: argparse.Namespace) -> None:
@@ -2173,7 +2691,7 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
 
     print(
         f"[http-master] Launching {workers} independent SO_REUSEPORT HTTP/tokenizer workers "
-        f"on http://{args.host}:{args.port} (OMP/OPENBLAS/RAYON_NUM_THREADS=1)",
+        f"on {_http_address(args.host, args.port)} (OMP/OPENBLAS/RAYON_NUM_THREADS=1)",
         flush=True,
     )
     for wid in range(workers):
@@ -2230,7 +2748,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=(os.environ.get("NC_DEFAULT_MAX_TOKENS") or os.environ.get("NC_MAX_OUTPUT_TOKENS") or None),
         help="Default output tokens when omitted (NC_DEFAULT_MAX_TOKENS / NC_MAX_OUTPUT_TOKENS)",
     )
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="0.0.0.0", help="Bind address (e.g. :: for IPv6)")
     ap.add_argument("--port", type=int, default=8888)
     ap.add_argument("--workers", type=int, default=int(os.environ.get("HTTP_WORKERS", "4")))
     ap.add_argument("--reuse-port", action="store_true", help="Enable SO_REUSEPORT (used by multiprocess workers)")
@@ -2254,7 +2772,7 @@ def main() -> None:
         reuse_port=args.reuse_port,
     )
     print(
-        f"[http-w{wid}] OpenAI-compatible multimodal server listening on http://{args.host}:{args.port} "
+        f"[http-w{wid}] OpenAI-compatible multimodal server listening on {_http_address(args.host, args.port)} "
         f"(reuse_port={args.reuse_port}, shm_ring={'on' if shm_ring._ring else 'fallback'})",
         flush=True,
     )

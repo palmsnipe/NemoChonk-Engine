@@ -30,6 +30,9 @@ except ImportError:
 PIXTRAL_MEAN = (0.48145466, 0.4578275, 0.40821073)
 PIXTRAL_STD = (0.26862954, 0.26130258, 0.27577711)
 
+# The only decoders a client's image may reach: Pillow knows many more, and hands EPS to Ghostscript
+IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
+
 
 def load_pil_image(url_or_data: str) -> Image.Image:
     """Load an image from a data URI, HTTP(S) URL, or (opt-in) local path.
@@ -46,7 +49,7 @@ def load_pil_image(url_or_data: str) -> Image.Image:
         raw = base64.b64decode(b64)
         if len(raw) > max_bytes:
             raise ValueError(f"decoded image exceeds limit ({max_bytes} bytes)")
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        return Image.open(io.BytesIO(raw), formats=IMAGE_FORMATS).convert("RGB")
     if url_or_data.startswith(("http://", "https://")):
         if os.environ.get("NC_ALLOW_REMOTE_IMAGES", "1") == "0":
             raise ValueError("remote image URLs disabled (NC_ALLOW_REMOTE_IMAGES=0)")
@@ -55,12 +58,12 @@ def load_pil_image(url_or_data: str) -> Image.Image:
             raw = resp.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise ValueError(f"remote image exceeds limit ({max_bytes} bytes)")
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        return Image.open(io.BytesIO(raw), formats=IMAGE_FORMATS).convert("RGB")
     if os.environ.get("NC_ALLOW_LOCAL_IMAGES", "0") != "1":
         raise ValueError(
             "local image paths are disabled by default (use data URI/URL or set NC_ALLOW_LOCAL_IMAGES=1)"
         )
-    return Image.open(url_or_data).convert("RGB")
+    return Image.open(url_or_data, formats=IMAGE_FORMATS).convert("RGB")
 
 
 def preprocess_pixtral_fallback(
@@ -144,6 +147,29 @@ def pair_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _normalize_mc_response_format(rf: Any) -> dict[str, Any] | None:
+    """Normalize an OpenAI response_format dict for mistral_common's strict Pydantic models."""
+    if not isinstance(rf, dict):
+        return None
+    rf_type = rf.get("type")
+    if rf_type == "json_object":
+        return {"type": "json_object"}
+    if rf_type == "json_schema" and isinstance(rf.get("json_schema"), dict):
+        js = rf["json_schema"]
+        if not isinstance(js.get("schema"), dict):
+            return None
+        mc_js: dict[str, Any] = {
+            "name": js["name"] if isinstance(js.get("name"), str) and js["name"] else "response",
+            "schema": js["schema"],
+        }
+        if isinstance(js.get("description"), str):
+            mc_js["description"] = js["description"]
+        if isinstance(js.get("strict"), bool):
+            mc_js["strict"] = js["strict"]
+        return {"type": "json_schema", "json_schema": mc_js}
+    return None
+
+
 class TekkenTokenizer:
     def __init__(self, model_dir: str) -> None:
         self.model_dir = model_dir
@@ -203,12 +229,15 @@ class TekkenTokenizer:
         reasoning_effort: str = "high",
         tools: list[dict[str, Any]] | None = None,
         continue_final: bool = False,
+        response_format: dict[str, Any] | None = None,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
         """Return `(token_ids, preprocessed_images)` where each image is `(H, W, chw_f32_bytes)`.
 
         With `continue_final`, a final assistant message is a prefix the model continues, with no end of turn."""
         if self._mc_tok is not None:
-            return self._encode_chat_mistral_common(messages, reasoning_effort, tools, continue_final)
+            return self._encode_chat_mistral_common(
+                messages, reasoning_effort, tools, continue_final, response_format=response_format
+            )
         if tools or any(m.get("role") == "tool" or m.get("tool_calls") for m in messages):
             raise ValueError("tool calls need mistral_common, the fallback template has none (run ./scripts/setup_wsl.sh)")
         return self._encode_chat_fallback(messages)
@@ -232,6 +261,7 @@ class TekkenTokenizer:
         reasoning_effort: str,
         tools: list[dict[str, Any]] | None,
         continue_final: bool = False,
+        response_format: dict[str, Any] | None = None,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
         from mistral_common.protocol.instruct.chunk import ThinkChunk  # type: ignore
         from mistral_common.protocol.instruct.messages import (  # type: ignore
@@ -365,25 +395,29 @@ class TekkenTokenizer:
         eff_map = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
         norm_effort = eff_map.get(str(reasoning_effort).lower()) if reasoning_effort else None
 
-        # Handle Mistral v15 model_settings / reasoning_effort gracefully across mistral-common versions
+        # Handle Mistral v15 reasoning_effort + response_format ([MODEL_SETTINGS]) across mistral-common versions.
+        mc_rf = _normalize_mc_response_format(response_format)
+        candidates: list[dict[str, Any]] = []
+        if norm_effort is not None and mc_rf is not None:
+            candidates.append({"reasoning_effort": norm_effort, "response_format": mc_rf})
         if norm_effort is not None:
+            candidates.append({"reasoning_effort": norm_effort})
+        if mc_rf is not None:
+            candidates.append({"response_format": mc_rf})
+        candidates.append({})
+
+        enc = None
+        last_exc: Exception | None = None
+        for extra in candidates:
             try:
-                from mistral_common.protocol.instruct.request import ModelSettings  # type: ignore
-
-                req_kwargs["model_settings"] = ModelSettings(reasoning_effort=norm_effort)
-                req = ChatCompletionRequest(**req_kwargs)
-            except Exception:
-                req_kwargs.pop("model_settings", None)
-                try:
-                    req_kwargs["reasoning_effort"] = norm_effort
-                    req = ChatCompletionRequest(**req_kwargs)
-                except Exception:
-                    req_kwargs.pop("reasoning_effort", None)
-                    req = ChatCompletionRequest(**req_kwargs)
-        else:
-            req = ChatCompletionRequest(**req_kwargs)
-
-        enc = self._mc_tok.encode_chat_completion(req)
+                req = ChatCompletionRequest(**req_kwargs, **extra)
+                enc = self._mc_tok.encode_chat_completion(req)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if enc is None:
+            assert last_exc is not None
+            raise last_exc
         images_out: list[tuple[int, int, bytes]] = []
         for arr in getattr(enc, "images", []) or []:
             # mistral_common returns float32 CHW array [3, H, W] (already resized to mult of 28 & normalized!)
@@ -483,8 +517,10 @@ class TekkenTokenizer:
         return ForcedTool(paths, start, args)
 
     def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
-        """`split_reasoning_and_tools` on token ids: only the control tokens mark reasoning and calls, so a reply
-        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning."""
+        """`(reasoning, content, tool_calls)` of a reply, split on token ids: only the control tokens mark reasoning
+        and calls, so a reply that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside
+        reasoning stays reasoning. A control token that marks nothing is dropped, never written out as text.
+        Without any call, the text after the call tokens is content."""
         think, end, calls, args, call_id = (
             self.special_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
         )
@@ -512,14 +548,16 @@ class TekkenTokenizer:
                 part.append(t)
 
         def text(x: list[int]) -> str:
-            return self.decode_ids(x, skip_special=False).strip()
+            return self.decode_ids(x, skip_special=True).strip()
 
         reasoning = text(reasoning_ids) if reasoning_ids is not None else None
         tool_calls: list[dict[str, Any]] = []
         if segs and not any(seg["has_args"] for seg in segs):
             # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
-            _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(segs[0]["name"]))
-            return reasoning, text(content_ids), tool_calls
+            for seg in segs:
+                tool_calls = legacy_tool_calls(text(seg["name"]))
+                if tool_calls:
+                    break
         decoder = json.JSONDecoder()
         for ci, seg in enumerate(segs):
             name, args_str = text(seg["name"]), text(seg["args"])
@@ -536,6 +574,9 @@ class TekkenTokenizer:
                     "function": {"name": name, "arguments": args_out},
                 }
             )
+        if not tool_calls:  # the call tokens started no call: what follows them is part of the answer
+            content_ids += [t for seg in segs for t in seg["name"] + seg["id"] + seg["args"]
+                            if t not in (think, end, args, call_id)]
         return reasoning, text(content_ids), tool_calls
 
     def encode_text(self, text: str) -> list[int]:
@@ -620,7 +661,7 @@ class ForcedTool:
         tokens = tokens[sep + 1:-1]
         if self.start_id in tokens or self.args_id in tokens or tokenizer.eos_id in tokens:
             raise ValueError("Unexpected control token in arguments")
-        arguments = tokenizer.decode_ids(tokens, skip_special=False).strip()
+        arguments = tokenizer.decode_ids(tokens, skip_special=True).strip()
         obj = json.loads(arguments, object_pairs_hook=_unique_arguments)
         if not isinstance(obj, dict):
             raise ValueError("Expected a JSON object")
@@ -632,86 +673,35 @@ class ForcedTool:
         }
 
 
-def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str, Any]]]:
-    """Extract `[THINK]...[/THINK]` reasoning and Mistral `[TOOL_CALLS]` blocks (v15 `[ARGS]` and JSON)."""
-    reasoning: str | None = None
-    content = text
-
-    m = re.search(r"\[THINK\](.*?)\[/THINK\]", content, flags=re.DOTALL)
-    if m:
-        reasoning = m.group(1).strip()
-        content = (content[: m.start()] + content[m.end() :]).strip()
-    elif "[THINK]" in content:
-        idx = content.find("[THINK]")
-        reasoning = content[idx + 7 :].strip()
-        content = content[:idx].strip()
-
+def legacy_tool_calls(text: str) -> list[dict[str, Any]]:
+    """The calls of the legacy JSON format, `text` being what follows `[TOOL_CALLS]`:
+    `[{"name": ..., "arguments": ...}]`. It is read as JSON only, so a marker spelled in an argument stays text."""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if not isinstance(parsed, list):
+        return []
     tool_calls: list[dict[str, Any]] = []
-    if "[TOOL_CALLS]" in content:
-        idx = content.find("[TOOL_CALLS]")
-        raw_tc = content[idx + len("[TOOL_CALLS]") :].replace("</s>", "").strip()
-        content = content[:idx].strip()
-
-        # Primary format (Mistral Tekken v15):
-        #   [TOOL_CALLS]<name>[ARGS]<json_obj>([TOOL_CALLS]<name>[ARGS]<json_obj>)*
-        # Optional [CALL_ID]<id> may appear before [ARGS].
-        if "[ARGS]" in raw_tc:
-            decoder = json.JSONDecoder()
-            segments = raw_tc.split("[TOOL_CALLS]")
-            for ci, seg in enumerate(segments):
-                seg = seg.strip()
-                if not seg or "[ARGS]" not in seg:
-                    continue
-                head, args_raw = seg.split("[ARGS]", 1)
-                call_id = new_call_id()
-                if "[CALL_ID]" in head:
-                    name_part, id_part = head.split("[CALL_ID]", 1)
-                    name = name_part.strip()
-                    if id_part.strip():
-                        call_id = id_part.strip()
-                else:
-                    name = head.strip()
-                args_str = args_raw.strip()
-                try:
-                    parsed_args, _ = decoder.raw_decode(args_str)
-                    args_out = json.dumps(parsed_args)
-                except Exception:
-                    args_out = args_str if args_str else "{}"
-                if name:
-                    tool_calls.append(
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": args_out,
-                            },
-                        }
-                    )
-        else:
-            # Legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
-            try:
-                parsed = json.loads(raw_tc)
-                if isinstance(parsed, dict):
-                    parsed = [parsed]
-                if isinstance(parsed, list):
-                    for ci, call in enumerate(parsed):
-                        if not isinstance(call, dict):
-                            continue
-                        args = call.get("arguments", {})
-                        if not isinstance(args, str):
-                            args = json.dumps(args)
-                        tool_calls.append(
-                            {
-                                "id": call.get("id") or new_call_id(),
-                                "type": "function",
-                                "function": {
-                                    "name": call.get("name", ""),
-                                    "arguments": args,
-                                },
-                            }
-                        )
-            except Exception:
-                pass
-
-    return reasoning, content, tool_calls
+    for call in parsed:
+        if not isinstance(call, dict):
+            continue
+        name = call.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        args = call.get("arguments", {})
+        if not isinstance(args, str):
+            args = json.dumps(args)
+        tool_calls.append(
+            {
+                "id": call.get("id") or new_call_id(),
+                "type": "function",
+                "function": {
+                    "name": name.strip(),
+                    "arguments": args,
+                },
+            }
+        )
+    return tool_calls

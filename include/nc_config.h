@@ -60,10 +60,12 @@ struct ModelConfig {
     // Latent Shortcut MoE ('E', 28 layers + 1 MTP layer)
     int moe_num_experts         = 512;
     int moe_top_k               = 10;
+    int moe_top_k_trunk         = 10;      // Optional NC_TRUNK_TOP_K override (MTP stays at moe_top_k)
     int moe_latent_dim          = 768;
     int moe_expert_hidden_dim   = 4096;
     int moe_shared_hidden_dim   = 4096;
     float moe_routed_scale      = 3.16f;
+    float moe_routed_scale_trunk = 3.16f;  // Optional NC_ROUTED_SCALE override (MTP stays at moe_routed_scale)
     bool moe_shortcut_pos1      = true;
     bool moe_router_bias_logit  = false;   // false="score" (Nano), true="logit" (Flash)
 
@@ -152,28 +154,73 @@ enum class WeightQuantMode : uint8_t {
 };
 
 enum class FitqCode : uint8_t {
-    NONE  = 0,
-    FQ3P5 = 1,  // 3.5 bpw: Q2 coarse (L=24, kS_c=6, W_c=12) + f2 fine (W_f=16), W=28, r=c+4*f, centre=21.0
-    FQ5   = 2,  // 5.0 bpw: Q3 coarse (L=32, kS_c=8, W_c=16) + f3 fine (W_f=24), W=40, r=4*c+7*f, centre=114.5
-    FQ6   = 3   // 6.0 bpw: Q4 coarse (L=32, kS_c=8, W_c=16) + f4 fine (W_f=32), W=48, r=3*c+4*f, centre=120.0
+    NONE   = 0,
+    FQ3P5  = 1,  // 3.50 bpw: Q2 coarse (L=24, kS_c=6, W_c=12) + f2 fine (W_f=16), W=28, r=c+4*f, centre=21.0
+    FQ5    = 2,  // 5.00 bpw: Q3 coarse (L=32, kS_c=8, W_c=16) + f3 fine (W_f=24), W=40, r=4*c+7*f, centre=114.5
+    FQ6    = 3,  // 6.00 bpw: Q4 coarse (L=32, kS_c=8, W_c=16) + f4 fine (W_f=32), W=48, r=3*c+4*f, centre=120.0
+    FQ1P25 = 4,  // 1.25 bpw: V=8, Q2 coarse (L=32, kS_c=10, W_c=10), W=10, centre=15.0
+    FQ1P5  = 5,  // 1.50 bpw: V=8, Q2 coarse (L=32, kS_c=12, W_c=12), W=12, centre=15.0
+    FQ1P75 = 6,  // 1.75 bpw: V=4, Q2 coarse (L=32, kS_c=7,  W_c=14), W=14, centre=15.0
+    FQ2    = 7,  // 2.00 bpw: V=4, Q3 coarse (L=32, kS_c=8,  W_c=16), W=16, centre=22.5
+    FQ2P5  = 8,  // 2.50 bpw: V=4, Q3 coarse (L=32, kS_c=10, W_c=20), W=20, centre=22.5
+    FQ3    = 9,  // 3.00 bpw: V=4, Q2 coarse (L=32, kS_c=8,  W_c=16) + f1 fine (W_f=8), W=24, r=c+8*f, centre=19.0
+    FQ4    = 10, // 4.00 bpw: V=4, Q3 coarse (L=32, kS_c=8,  W_c=16) + f2 fine (W_f=16), W=32, r=c+4*f, centre=28.5
+    FQ4P5  = 11, // 4.50 bpw: V=4, Q3 coarse (L=32, kS_c=10, W_c=20) + f2 fine (W_f=16), W=36, r=c+4*f, centre=28.5
+    FQ5P5  = 12, // 5.50 bpw: V=4, Q3 coarse (L=24, kS_c=6,  W_c=12) + f4 fine (W_f=32), W=44, r=3*c+4*f, centre=97.5
+    PLAIN8 = 13  // 8.00 bpw: raw u8 [N, K] stored directly as Option-C INT8 (u ^ 0x80), centre=128.0
 };
 
 inline int fitq_tile_words(FitqCode c) {
     switch (c) {
-        case FitqCode::FQ3P5: return 28;
-        case FitqCode::FQ5:   return 40;
-        case FitqCode::FQ6:   return 48;
-        default:              return 0;
+        case FitqCode::FQ1P25: return 10;
+        case FitqCode::FQ1P5:  return 12;
+        case FitqCode::FQ1P75: return 14;
+        case FitqCode::FQ2:    return 16;
+        case FitqCode::FQ2P5:  return 20;
+        case FitqCode::FQ3:    return 24;
+        case FitqCode::FQ3P5:  return 28;
+        case FitqCode::FQ4:    return 32;
+        case FitqCode::FQ4P5:  return 36;
+        case FitqCode::FQ5:    return 40;
+        case FitqCode::FQ5P5:  return 44;
+        case FitqCode::FQ6:    return 48;
+        default:               return 0;
     }
 }
 
 inline float fitq_centre(FitqCode c) {
     switch (c) {
-        case FitqCode::FQ3P5: return 21.0f;
-        case FitqCode::FQ5:   return 114.5f;
-        case FitqCode::FQ6:   return 120.0f;
-        default:              return 0.0f;
+        case FitqCode::FQ1P25: return 15.0f;
+        case FitqCode::FQ1P5:  return 15.0f;
+        case FitqCode::FQ1P75: return 15.0f;
+        case FitqCode::FQ2:    return 22.5f;
+        case FitqCode::FQ2P5:  return 22.5f;
+        case FitqCode::FQ3:    return 19.0f;
+        case FitqCode::FQ3P5:  return 21.0f;
+        case FitqCode::FQ4:    return 28.5f;
+        case FitqCode::FQ4P5:  return 28.5f;
+        case FitqCode::FQ5:    return 114.5f;
+        case FitqCode::FQ5P5:  return 97.5f;
+        case FitqCode::FQ6:    return 120.0f;
+        case FitqCode::PLAIN8: return 128.0f;
+        default:               return 0.0f;
     }
+}
+
+inline float fitq_s8_centre_res(FitqCode c) {
+    switch (c) {
+        case FitqCode::FQ2:    return -0.5f;
+        case FitqCode::FQ2P5:  return -0.5f;
+        case FitqCode::FQ4:    return -0.5f;
+        case FitqCode::FQ4P5:  return -0.5f;
+        case FitqCode::FQ5:    return 13.5f;
+        case FitqCode::FQ5P5:  return 30.5f;
+        default:               return 0.0f;
+    }
+}
+
+inline bool fitq_needs_a8_sum(FitqCode c) {
+    return fitq_s8_centre_res(c) != 0.0f;
 }
 
 inline bool is_int4_quant(WeightQuantMode m) {
@@ -186,6 +233,7 @@ inline int int4_group_size(WeightQuantMode m) {
 
 struct RuntimeConfig {
     std::string model_dir;
+    std::string weight_overlay_path;  // Optional .safetensors overlay (or dir with overlay.safetensors)
     std::string pca_sidecar_path;     // Optional PCA-64 draft LM head sidecar
     std::string prepared_cache_path;  // Optional pre-packed binary weight cache
 
@@ -207,11 +255,14 @@ struct RuntimeConfig {
     bool mtp_kv_fp8                = true;   // Store MTP KV cache in FP8 (saves 0.5 GiB at 1M ctx)
     bool evict_page_cache          = true;   // POSIX_FADV_DONTNEED after load (critical on DGX Spark!)
 
-    // Tensor Parallelism (TP=1 single GPU, TP=2/4 multi-Spark over ConnectX-7 RoCE v2 + NCCL/RDMA)
+    // Tensor Parallelism (TP=1 single GPU, TP=2/4 multi-Spark over ConnectX-7 RoCE v2 + NCCL/RDMA,
+    // or single-host multi-GPU via local CUDA P2P IPC)
+    int cuda_device                = 0;
     int tp_world                   = 1;
     int tp_rank                    = 0;
     std::string tp_master          = "127.0.0.1";
     int tp_master_port             = 29591;
+    std::string adapter_path;      // Optional BF16 K=5 MoE adapter .safetensors (--adapter / NC_ADAPTER_PATH)
 
     // Flash-422B TP=4 bare-metal optimizations (auto-enabled ONLY for FLASH_422B + TP>1; Nano stays untouched)
     bool enable_rdma_mesh          = true;  // Direct ConnectX-7 ibverbs full-mesh AllReduce (NC_RDMA_MESH)

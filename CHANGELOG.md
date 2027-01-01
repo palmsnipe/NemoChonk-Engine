@@ -33,6 +33,43 @@ First release of the palmsnipe fork, based on [MiaAI-Lab’s engine at 8300e53](
 - Fixed silent code responses after a stray tool-call marker in the OpenAI and Anthropic chat frontends.
 - Added [configuration and guard requirements](KV-SHARDING.md) and [two-Spark benchmarks and validation](benchmarks/flash-tp2/). Standard launcher defaults are unchanged.
 
+## v1.1 — 2026-12-30
+
+### Changed
+- **NemoChonk-Nano decode optimizations (10-round loop, `TV = 0`, strict MXFP8 default):**
+  - Rebuilt decode MoE W1 (`moe_w1_n768_2np_k`, `w1_pair_pref=1`, `w1_npw=2`, `w1_grid_y=24`, `w1_sc2=1`) and W2 (`lean128`, `w2_sc4=1`, SMEM-staged `w2_sx=1`) with lower register usage and 0 spills.
+  - Added lossless Stage B `SbTileK128` MXFP8 (`mx8_sb=1`, `sb_sc4=1`, lane-packed `sb_exc4=1`), lossless 12-bit BF16 SoA + fused dual `gate+down` (`bf16_p12=2`, `p12_up=1`, `−28` graph launches), sparse `dense_w2` (`T<=4`), fused `clamped_relu2`, and `shared_t32_ta=1` (`drv=56 → 0`).
+  - Enabled CUDA Graph `UseNodePriority` (`graph_node_prio=1`) with row-threshold W1 priority (`w1_prio_r_thr=15`), plus OLS allocator recalibration and `allow_k0=0` / `nano_copy_min_len=6`.
+  - Added covariance-weighted PCA-256 draft sidecar support (`nc_pca256_cov_r3.bin`, `pca_swz_xgrp=1`), per-concurrency entropy-gated speculative depth `K ∈ {1,2,3}` (`conf_gate_mode=2`, `conf_per_b=1`, zero-sync `K=1` at `B>=7`), and `NC_TUNE_FILE` hot-reload tuning.
+- **NemoChonk-Nano prefill optimizations (`cached=0`, `4k–256k`):**
+  - Raised default chunking to `MAX_BATCH=16384` with `pf_tail_absorb=2048` and `8K`/`16K` cuBLASLt MXFP8 buckets.
+  - Upgraded QMMA prefill MoE (`w2_qmma_ctg=1`, `w2_qmma_bn=128`, `w1_2x4=1`, `moe_w1_ind_a=1`, parallel `moe_pf_fast_glue=1`, `TRANS_SC` + all-bk-live `moe_pf_r10_fast=1`).
+  - Upgraded GDP prefill (`gdp_tf32=1`, `gdp_scan_2vt=1`, `gdp_scan_pipe=1`, `gdp_inv3=1`, `gdp_trim_tri=1`), deferred mixer wide-residual writes (`wide_defer=1`), and sparse MQA / DSA (`NC_SMQA_H16_V2=2` default, `dsa_dense_fast=1`, `dsa_r9_fast=1`).
+- **Updated `sparkDash` live benchmarks (`ctx=524288`, `slots=8`, `T=1.0`, thinking on):**
+  - Decode agg median **`+12.62%`** (`×1: 76.4`, `×2: 127.4`, `×4: 204.8`, `×8: 307.3 tok/s`).
+  - Prefill throughput median **`+47.37%`** (`4k: 5,334.4`, `8k: 5,650.2`, `16k: 5,420.3`, `32k: 5,295.7`, `64k: 5,175.6`, `128k: 5,057.1`, `256k: 4,852.5 tok/s`).
+
+### Fixed
+- Fixed `s_inv_z` normalization race across all 4 draft finalize kernels, `draft_temp_scale` bypass sites, Stage B `slice_linear_rows` offsets and `ckey` isolation (`mx8_sb`, `sb_exc4`), `thinking_budget` early-break `last_slot`, paged-KV promotion cap (`Suite 70A`), W1 graph-priority kernel name matching, `pf_shared_ms` profiling timer, and Suite `70C` deterministic W2 oracle.
+- Verified with `make test-host` (`4/4`) and `./build/test_kernels` (incl. Suites `62–70I`, `0 failures`, `0` register spills on new kernels).
+- **Tool-call text is no longer read as control tokens:** streamed tool-call arguments keep a literal `</s>` (it was deleted, so streamed and whole replies differed), legacy JSON calls whose arguments mention `[ARGS]` or `[THINK]` parse, and streamed calls and calls recovered from unclosed reasoning split only at the real `[ARGS]` / `[CALL_ID]` tokens, as `split_reply` does. `[ARGS]` typed out after a `[TOOL_CALLS]` token no longer starts a call. Control tokens that mark nothing are dropped from content, reasoning and arguments instead of being written out as text.
+
+## Unreleased — NemoChonk-Nano TP=2 on 2× DGX Spark
+
+### Added
+- **Nano-95B TP=2 (`start-nano-tp2.sh` / `stop-nano-tp2.sh`):** runs one `NemoChonk-Nano-95B-A7B-Preview` instance across two DGX Sparks (`HEAD_HOST` rank 0 + `WORKER1` rank 1) over the existing ConnectX-7 RDMA/NCCL + NFSv4.2 transport. Default capacity: **1M ctx**, **16 slots** (up to 32), **40,960 KV pages = 10.49M pooled tokens = 58.01 GiB/rank** (shared paged FP8 KV+Idx pool, replicated because `attn_n_kv_heads=1`), `MAX_BATCH=16384`, Vision on rank 1, PCA-256 sidecar sharded `131,072` rows/rank.
+- **Nano TP profile in engine init:** enables TP transport + generic fast paths for Nano (`enable_sharded_lm_head`, `enable_dist_stoch_verify_`, `enable_coalesced_moe_ar`, `enable_fused_ar_wide`, `enable_sharded_moe_pre_/up_`, `enable_sharded_mtp_linear_`) while keeping Flash-only CUDA graph emitters, TC prefill and Track B defaults off. Flash TP=2/4 and Nano TP=1 gating is unchanged.
+- **Weight loader:** `shard_lm_head` now also applies to `cfg.is_nano() && tp > 1` (vocab/2 = 131,072 rows/rank; PCA sidecar and MXFP4 draft head split per rank).
+- **GDP prefill for 12 local heads:** instantiated the existing fused conv+WY prep/scan templates (`gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<12>`, `gdp_wy_scan_chunk16_8w_kernel<1,12>`) for Nano TP=2 instead of the slow unfused conv+Householder fallback (GDP prefill 1233 → 462 ms per 8K chunk).
+- **TP=2 sequence-parallel DSA indexer for Nano:** enabled the existing `build_dsa_sp_plan_tp2` + packed all-gather path for MXFP8 Nano TP=2 (long-context prefill → ~5.2K tok/s at 126K prompt).
+- **KV pool TP-safe sizing:** page capacity is exchanged across ranks via all-gather and clamped to the minimum budget-derived fit (ranks differ by Vision placement); over-sized `NC_KV_POOL_PAGES` logs a warning and clamps instead of OOMing one rank.
+- **Parity/benchmark helper:** `tests/nano_tp2_check.py` (greedy output parity vs a saved TP=1 strict Track-A reference + C=1..16 decode benchmark).
+- **Launcher/config isolation:** `scripts/tp4_config.sh` gains a `NANO_TP2=1` family with its own state/run/log/socket/NFS names & ports (NFS 2054, export 154), `NC_USE_SYSTEMD=0` default for Nano (setsid + pidfiles), and parameterized `NC_TAG`/`HTTP_UNIT_NAME` so Flash and Nano stacks do not collide. `scripts/start.sh` also honors `NC_USE_SYSTEMD=0`.
+
+### Verified
+- Strict Track A greedy outputs of Nano TP=2 match single-GPU Nano TP=1 **exactly** on 6 prompts (math/code/Catalan/needle), plus prefix-cache reuse, 8-way concurrent shared-prefix COW, 126K & 858K-token needle recall and remote Vision (`Vermell` on a red image).
+- Memory on each Spark: ~91–93 GiB resident (incl. 3.0 GiB BF16 shadows), ~19–20 GiB `MemAvailable` with 40,960 KV pages; `MAX_BATCH=16384` + Track A prefill ~5.5K tok/s at 52K prompt. Track B (`MX8=15`/`QMMA=1`) was tested on TP=2 and is slower (~4.9K tok/s) than strict Track A with the TP=2 geometry, so it stays opt-in.
+
 ## v1.04 — 2026-12-26
 
 ### Added

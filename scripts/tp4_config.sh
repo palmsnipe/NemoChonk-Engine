@@ -49,11 +49,47 @@ if [[ "${NC_NO_LOCAL:-0}" != "1" && -f "${ROOT}/.env" ]]; then
   unset _nc_line _nc_key _nc_val
 fi
 
+# 2b. Nano TP=2 family selector (NANO_TP2=1, normally set by start-nano-tp2.sh)
+if [[ "${NANO_TP2:-0}" == "1" ]]; then
+  FITQ=0
+  DERISKED=0
+  QUANT=""
+  _nc_default_repo="mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  _nc_default_dir="${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview"
+  _nc_default_name="NemoChonk-Nano"
+  TP=2
+  MEM_NEED_GIB="${MEM_NEED_GIB:-96}"
+  MODEL_DISK_GIB="${MODEL_DISK_GIB:-75}"
+  MODEL_SIZE_LABEL="${MODEL_SIZE_LABEL:-~59 GiB}"
+  MODEL_SHARD_COUNT="${MODEL_SHARD_COUNT:-4}"
+  MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
+  MAX_SLOTS="${MAX_SLOTS:-16}"
+  HTTP_WORKERS="${HTTP_WORKERS:-2}"
+  MAX_BATCH="${MAX_BATCH:-16384}"
+  export NC_KV_POOL_PAGES="${NC_KV_POOL_PAGES:-40960}"
+  export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-6}"
+  export NC_FITQ2_TP2_VISION_RANK1="${NC_FITQ2_TP2_VISION_RANK1:-1}"
+  NC_TAG="${NC_TAG:-nano-tp2}"
+  HTTP_UNIT_NAME="${HTTP_UNIT_NAME:-nemochonk-nano-tp2-http}"
+  CONTAINER_NAME="${CONTAINER_NAME:-nemochonk-nano-tp2}"
+  WORKER_BIN_SUBDIR="${WORKER_BIN_SUBDIR:-.cache/nemochonk-nano-tp2/bin}"
+  STATE_DIR="${STATE_DIR:-${HOME}/.local/state/nemochonk-nano-tp2}"
+  RUN_DIR="${RUN_DIR:-${ROOT}/run-nano-tp2}"
+  LOG_ARCHIVE_DIR="${LOG_ARCHIVE_DIR:-${ROOT}/logs-nano-tp2}"
+  SOCK_NAME="${SOCK_NAME:-nemochonk_nano_tp2.sock}"
+  NFS_DOCKER_CONTAINER="${NFS_DOCKER_CONTAINER:-nemochonk-nano-tp2-nfs}"
+  NFS_PORT="${NFS_PORT:-2054}"
+  NFS_EXPORT_ID="${NFS_EXPORT_ID:-154}"
+fi
+NC_TAG="${NC_TAG:-flash-tp4}"
+HTTP_UNIT_NAME="${HTTP_UNIT_NAME:-nemochonk-flash-tp4-http}"
+
 # 3. Model defaults
 #    QUANT=lossless|fitq|derisked (convenience alias for FITQ / DERISKED)
 #      - lossless (default): mistralai/NemoChonk-Flash-422B-A24B-Preview (TP=4)
 #      - fitq / fitq2 / 3.5bpw: Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw
 #      - derisked: Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked
+if [[ "${NANO_TP2:-0}" != "1" ]]; then
 if [[ -n "${QUANT:-}" ]]; then
   case "${QUANT,,}" in
     lossless|mxfp4|fp4|default)
@@ -131,6 +167,7 @@ esac
   export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-7}"
   export NC_FITQ2_TP2_VISION_RANK1="${NC_FITQ2_TP2_VISION_RANK1:-1}"
 fi
+fi
 HF_REPO_ID="${HF_REPO_ID:-${_nc_default_repo}}"
 HF_CACHE_DIR="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"
 MODEL_DIR="${MODEL_DIR:-${_nc_default_dir}}"
@@ -169,7 +206,8 @@ WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-${MODEL_DIR}}"
 NFS_DOCKER="${NFS_DOCKER:-auto}"                 # auto | 1 | 0
 NFS_DOCKER_IMAGE="${NFS_DOCKER_IMAGE:-nemochonk-nfsd:local}"
 NFS_DOCKER_CONTAINER="${NFS_DOCKER_CONTAINER:-nemochonk-flash-tp4-nfs}"
-NFS_SERVER="${NFS_SERVER:-}"                     # empty -> auto-detected spark5 CX7 IP (10.80.0.5)
+NFS_SERVER="${NFS_SERVER:-}"                     # empty -> auto-detected spark5 CX7 IP (or management IP on rings)
+NFS_CLIENT_IPS="${NFS_CLIENT_IPS:-}"             # optional comma/space-separated override for NFS-Ganesha client allowlist
 NFS_PORT="${NFS_PORT:-2052}"
 NFS_EXPORT_ID="${NFS_EXPORT_ID:-152}"
 NFS_MODEL_PATH="${NFS_MODEL_PATH:-${MODEL_DIR}}"
@@ -209,7 +247,25 @@ MAX_SEQ_LEN="${MAX_SEQ_LEN:-524288}"
 MAX_SLOTS="${MAX_SLOTS:-8}"
 MTP_STEPS="${MTP_STEPS:-3}"
 SKIP_PCA="${SKIP_PCA:-0}"
-PCA_SIDECAR="${PCA_SIDECAR:-${MODEL_DIR}/nc_pca256.bin}"
+if [[ -z "${PCA_SIDECAR:-}" && "${FITQ:-0}" == "1" && "${TP:-4}" == "2" && "${NANO_TP2:-0}" != "1" && -f "${MODEL_DIR}/nc_pca256_cov.bin" ]]; then
+  PCA_SIDECAR="${MODEL_DIR}/nc_pca256_cov.bin"
+else
+  PCA_SIDECAR="${PCA_SIDECAR:-${MODEL_DIR}/nc_pca256.bin}"
+fi
+
+# Optional opt-in K=5 MoE healing adapter (OFF by default -> exact lossless K=10):
+#   Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+#   Enable with: K5_ADAPTER=1 ./start-flash-fitq-tp2.sh
+#   Auto-downloads adapter.safetensors on first enable if not present locally.
+K5_ADAPTER="${K5_ADAPTER:-0}"
+K5_ADAPTER_REPO="${K5_ADAPTER_REPO:-azampatti/NemoChonk-Flash-422B-K5-Adapter}"
+K5_ADAPTER_URL="${K5_ADAPTER_URL:-https://huggingface.co/${K5_ADAPTER_REPO}/resolve/main/adapter.safetensors}"
+K5_ADAPTER_SHA256="${K5_ADAPTER_SHA256:-bf08669eef9afe2fa24c699b7cf8ff852e1f7eb686dceb6bd8b5958d78d6fad1}"
+K5_ADAPTER_FILE="${K5_ADAPTER_FILE:-${ROOT}/k5_adapter/adapter.safetensors}"
+if [[ "${K5_ADAPTER}" == "1" ]]; then
+  export NC_TRUNK_TOP_K="${NC_TRUNK_TOP_K:-5}"
+  export NC_ADAPTER_PATH="${NC_ADAPTER_PATH:-/opt/nemochonk/bin/adapter.safetensors}"
+fi
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
@@ -243,9 +299,9 @@ fi
 
 # 10. Logging & validation helpers
 _nc_c() { [[ -t "$1" ]] && printf '\033[%sm' "$2" || true; }
-log()  { printf '%s[flash-tp4]%s %s\n' "$(_nc_c 1 '1;36')" "$(_nc_c 1 0)" "$*"; }
-warn() { printf '%s[flash-tp4] WARN:%s %s\n' "$(_nc_c 2 '1;33')" "$(_nc_c 2 0)" "$*" >&2; }
-die()  { printf '%s[flash-tp4] ERROR:%s %s\n' "$(_nc_c 2 '1;31')" "$(_nc_c 2 0)" "$*" >&2; exit 1; }
+log()  { printf '%s[%s]%s %s\n' "$(_nc_c 1 '1;36')" "${NC_TAG}" "$(_nc_c 1 0)" "$*"; }
+warn() { printf '%s[%s] WARN:%s %s\n' "$(_nc_c 2 '1;33')" "${NC_TAG}" "$(_nc_c 2 0)" "$*" >&2; }
+die()  { printf '%s[%s] ERROR:%s %s\n' "$(_nc_c 2 '1;31')" "${NC_TAG}" "$(_nc_c 2 0)" "$*" >&2; exit 1; }
 
 _flash_index_file() {
   local dir="$1"
@@ -341,10 +397,21 @@ primary_lan_addr() {
 
 health_host() {
   local h="${HOST}"
-  if [[ "${h}" == "0.0.0.0" || "${h}" == "::" ]]; then
+  if [[ "${h}" == "0.0.0.0" ]]; then
     h="127.0.0.1"
+  elif [[ "${h}" == "::" ]]; then
+    h="[::1]"
   elif [[ "${h}" == *:* && "${h}" != \[*\] ]]; then
     h="[${h}]"
   fi
   printf '%s\n' "${h}"
+}
+
+tp4_check_frontend_deps() {
+  if ! "${PY_BIN}" -c "from mistral_common.tokens.tokenizers.mistral import MistralTokenizer" >/dev/null 2>&1; then
+    warn "Cannot import mistral_common in ${PY_BIN}; tool calls require the official Tekken tokenizer. Run ./scripts/setup_wsl.sh on the head node."
+  fi
+  if ! "${PY_BIN}" -c "import cv2" >/dev/null 2>&1; then
+    warn "Cannot import opencv (cv2) in ${PY_BIN}; multimodal image requests may fail. Run ./scripts/setup_wsl.sh on the head node."
+  fi
 }
