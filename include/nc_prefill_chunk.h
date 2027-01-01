@@ -190,6 +190,18 @@ inline int choose_prefix_eviction_victim(const std::vector<PrefixEvictCandidate>
     return victim;
 }
 
+// The 16-entry sharded checkpoint bank must retain short active conversations
+// even after a burst of long prompts. Page-pressure eviction is independent.
+inline int choose_prefix_lru_metadata_victim(const std::vector<PrefixEvictCandidate>& cands) {
+    int victim = -1;
+    for (int i = 0; i < static_cast<int>(cands.size()); ++i) {
+        const auto& c = cands[i];
+        if (c.len <= 0 || c.is_protected) continue;
+        if (victim < 0 || c.lru_seq < cands[victim].lru_seq) victim = i;
+    }
+    return victim;
+}
+
 // Roll back speculative page appends without mutating earlier committed entries.
 template <typename DecRefFn>
 inline void rollback_page_tail(std::vector<uint32_t>& pages, size_t old_count, DecRefFn&& dec_ref) {

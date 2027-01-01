@@ -249,6 +249,19 @@ static void test_prefix_eviction_and_admission_helpers() {
     assert(nc::choose_prefix_eviction_victim(cands, true) == -1);
     assert(nc::choose_prefix_eviction_victim(cands, false) == -1);
 
+    assert(nc::choose_prefix_lru_metadata_victim(cands) == -1);
+    // A long previous workload should not crowd out the latest four direct
+    // answers (stable + exact snapshots). Keep the oldest pinned entry.
+    std::vector<nc::PrefixEvictCandidate> bank(16);
+    for (int i = 0; i < 16; ++i) bank[i] = {16541, static_cast<uint64_t>(i+1), 0, i == 0};
+    for (int i = 1; i <= 8; ++i) {
+        int victim = nc::choose_prefix_lru_metadata_victim(bank);
+        assert(victim == i);
+        bank[victim] = {4201, static_cast<uint64_t>(16+i), 0, false};
+    }
+    assert(nc::choose_prefix_eviction_victim(bank, true) == -1);
+    assert(nc::choose_prefix_lru_metadata_victim(bank) == 9);
+
     // Head-of-line admission thrash guard.
     assert(nc::decide_pending_admission(false, 2, 999, 999, 100, 0, 0) ==
            nc::PendingAdmissionDecision::kAdmit);

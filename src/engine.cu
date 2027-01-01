@@ -13211,8 +13211,8 @@ void NemoChonkEngine::publish_global_prefix(
         }
     }
 
-    // Pick an empty unprotected slot; if full, replace the lowest-value unprotected victim only if
-    // the candidate is at least as valuable.
+    // Prefer a free checkpoint. The smaller sharded bank rotates by recency
+    // so long idle prefixes cannot crowd out all four current direct chats.
     int target = -1;
     for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
         const bool pinned = (i < static_cast<int>(prefix_pin_counts_.size()) &&
@@ -13224,11 +13224,13 @@ void NemoChonkEngine::publish_global_prefix(
     }
     if (target < 0) {
         const auto cands = build_prefix_evict_candidates();
-        const int victim = nc::choose_prefix_eviction_victim(cands, /*require_reclaimable_pages=*/false);
+        const int victim = kv_split_
+            ? nc::choose_prefix_lru_metadata_victim(cands)
+            : nc::choose_prefix_eviction_victim(cands, /*require_reclaimable_pages=*/false);
         if (victim < 0) return;
         const auto& v = global_prefixes_[static_cast<size_t>(victim)];
         const uint64_t now_seq = std::max(lru_seq, v.lru_seq);
-        if (nc::prefix_value_score(len, lru_seq, now_seq) <
+        if (!kv_split_ && nc::prefix_value_score(len, lru_seq, now_seq) <
             nc::prefix_value_score(v.len, v.lru_seq, now_seq)) {
             return;
         }
